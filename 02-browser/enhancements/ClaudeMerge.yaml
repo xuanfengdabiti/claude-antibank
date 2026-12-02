@@ -1,0 +1,65 @@
+profile:
+  store-selected: true
+ipv6: false
+dns:
+  ipv6: false
+  prefer-h3: false
+  nameserver-policy:
+    +.openai.com: &id001
+    - https://1.1.1.1/dns-query#AI-UK
+    +.chatgpt.com: *id001
+    +.oaistatic.com: *id001
+    +.oaiusercontent.com: *id001
+    +.sora.com: *id001
+    +.chat.com: *id001
+    +.openai.org: *id001
+    +.anthropic.com: *id001
+    +.claude.ai: *id001
+    +.claudeusercontent.com: *id001
+    +.clau.de: *id001
+    +.statsig.com: *id001
+    +.statsigapi.net: *id001
+    +.featuregates.org: *id001
+    +.featureassets.org: *id001
+    +.chatgpt.livekit.cloud: *id001
+    +.ipify.org: *id001
+    +.ip.sb: *id001
+    +.icanhazip.com: *id001
+    +.ipinfo.io: *id001
+    +.ipapi.co: *id001
+    +.ip-api.com: *id001
+    +.ipwho.is: *id001
+    +.myip.com: *id001
+    +.ifconfig.me: *id001
+    +.seeip.org: *id001
+    +.whatismyipaddress.com: *id001
+    +.ipip.net: *id001
+  fake-ip-filter:
+  - '*.lan'
+  - '*.local'
+  - '*.localhost'
+  - '*.test'
+  - localhost.ptlogin2.qq.com
+  - +.stun.*.*
+  - +.stun.*.*.*
+  - +.stun.*.*.*.*
+  - lens.l.google.com
+  - '*.srv.nintendo.net'
+  - +.stun.playstation.net
+  - xbox.*.*.microsoft.com
+  - '*.*.xboxlive.com'
+  - +.msftncsi.com
+  - +.msftconnecttest.com
+  - +.todesk.com
+  - +.todesk.cn
+  - +.todesk.net
+  listen: 127.0.0.1:1053
+  nameserver: *id001
+  fallback: []
+  proxy-server-nameserver:
+  - 223.5.5.5
+  - 119.29.29.29
+  respect-rules: false
+find-process-mode: strict
+prepend-rules:
+  - DOMAIN-SUFFIX,btrace.qq.com,REJECT

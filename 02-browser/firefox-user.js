@@ -1,0 +1,17 @@
+user_pref("geo.enabled", true);
+user_pref("permissions.default.geo", 1);
+user_pref("geo.provider.network.url", "http://127.0.0.1:8899/geolocate");
+user_pref("geo.provider.ms-windows-location", false);
+user_pref("network.http.http3.enable", false);
+user_pref("font.system.whitelist", "Arial,Times New Roman,Courier New,Segoe UI,Calibri,Tahoma,Verdana,Consolas,Sans UI,Sans UI Light,Sans UI Display,Song Serif,Song Serif Mono,Hei Sans,Kai Script,Fang Serif,Deng Sans");
+user_pref("font.name-list.sans-serif.x-western", "Segoe UI,Sans UI,Song Serif");
+user_pref("font.name-list.serif.x-western", "Times New Roman,Song Serif");
+user_pref("font.name-list.monospace.x-western", "Consolas,Song Serif Mono");
+user_pref("font.name.sans-serif.zh-CN", "Sans UI");
+user_pref("font.name.serif.zh-CN", "Song Serif");
+user_pref("font.name-list.sans-serif.zh-CN", "Sans UI,Song Serif");
+user_pref("font.name-list.serif.zh-CN", "Song Serif,Sans UI");
+user_pref("network.trr.mode", 5);
+user_pref("network.trr.uri", "");
+user_pref("media.peerconnection.enabled", false);
+user_pref("network.dns.native_https_rr.enabled", false);

@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "runtimeConfig": "C:\\ProgramData\\clash-verge-service\\users\\<USER-HASH>\\runtime\\config.yaml",
+  "profilesDir": "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\profiles",
+  "mergeFile": "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\profiles\\Merge.yaml",
+  "rulesEnhanceFile": "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\profiles\\<RULES-ENHANCE-UID>.yaml",
+  "controller": "127.0.0.1:9097",
+  "secret": "",
+  "group": "AI-UK",
+  "groupFallbackHint": "UK",
+  "claudeExe": "%LOCALAPPDATA%\\AnthropicClaude\\claude.exe",
+  "processRuleName": "claude.exe",
+  "expectCountry": "GB",
+  "proxyPort": 7897,
+  "tasks": {
+    "guard": "ClaudeGuard",
+    "wsWatch": "ClaudeWsWatch",
+    "watchdog": "ClaudeGuard-Watchdog",
+    "dnsFilter": "DNSDropRR",
+    "geoProvider": "GeoProvider"
+  },
+  "ruleUrl": "https://ip.net.coffee/claude/site.html"
+}

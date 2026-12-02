@@ -1,0 +1,18 @@
+# 本机实际配置（含控制器密钥），不要提交
+guardian.config.json
+
+# 运行时产物
+logs/
+snapshots/
+*.log
+*.heartbeat
+*.state
+
+# 备份
+03-backups/
+
+# 第三方库 / 二进制
+05-tools/pylibs/
+*.exe
+__pycache__/
+*.pyc
