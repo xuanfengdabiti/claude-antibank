@@ -22,6 +22,27 @@
 
 ---
 
+## 两条线：订阅管 Clash，脚本管 Windows
+
+```
+┌─────────────────────────────┬──────────────────────────────┐
+│        订阅（远程 YAML）      │      本地脚本（这台电脑）        │
+├─────────────────────────────┼──────────────────────────────┤
+│ · AI-UK 代理组               │ · 时区 / 区域格式 / 系统区域     │
+│ · 分流规则（含进程规则）       │ · 语言列表                    │
+│ · DNS 分流（国内 system）     │ · IPv6 关闭                   │
+│ · TUN 参数                   │ · 浏览器语言（可选哪个浏览器）    │
+│                             │ · 备份 / 回滚（死手开关）        │
+└─────────────────────────────┴──────────────────────────────┘
+```
+
+**关键原则**：脚本绝对不碰 Clash 配置文件 —— 切订阅、更新订阅都不会破坏系统设置；
+订阅里也自带 DNS 与规则，换电脑拉一次订阅就齐了。
+
+订阅里具体要写什么，见 **[04-docs/订阅配置说明.md](04-docs/订阅配置说明.md)**。
+
+---
+
 ## 四个核心机制
 
 ### 1. 进程级路由锁定
@@ -102,18 +123,40 @@ cd 01-scripts
 
 ## 命令一览
 
+### 系统环境脚本（claude-env.ps1）
+
+| 命令 | 作用 |
+|---|---|
+| `claude-env.ps1 -Check` | 只读体检（时区/区域/语言/IPv6/DNS/浏览器列表） |
+| `claude-env.ps1 -Backup` | 采集当前系统原值到 `backups\env-<时间戳>\state.json` |
+| `claude-env.ps1 -Apply` | 按目标值修改（自动备份 + 死手开关，失败自动回滚） |
+| `claude-env.ps1 -Restore` | 从最近备份逐项还原 |
+| `-Browsers "1,3"` / `all` | 指定要改语言的浏览器（不填则交互选择） |
+
+### Clash 守护脚本（claude-guardian.ps1）
+
 | 命令 | 作用 |
 |---|---|
 | `-Check` | 只体检，不改任何东西 |
-| `-Apply` | 体检 + 自动补齐缺失项（默认） |
-| `-UpdateRules` | 只拉取并应用最新分流规则 |
+| `-Apply` | 体检 + 自动补齐（拉取最新分流规则并集合并） |
+| `-UpdateRules` | 只拉取并应用最新规则 |
 | `-Rollback` | 回到最近一次快照 |
 | `-Init` | 重新探测环境，重写 `guardian.config.json` |
 | `-Setup` | 注册/修复计划任务与启动器 |
 | `-Migrate` | 把增强配置装进新的 Clash Verge 并绑定当前订阅 |
-| `-Silent` | 静默模式（开机任务用） |
 
----
+### 安全变更包装器（safe-apply.ps1）
+
+任何会动网络的脚本都应该用它包一层：
+
+```powershell
+.\safe-apply.ps1 -Name "改名" -Files a.yaml,b.json `
+    -ApplyCommand "powershell -File apply.ps1" `
+    -VerifyCommand "powershell -File verify.ps1" `
+    -TimeoutSec 90
+```
+
+验证连续失败或超时 → 独立看门狗进程自动还原文件并执行恢复命令。
 
 ## 15 项体检
 
@@ -130,6 +173,10 @@ Clash 模式 · 出口组 · 核心域名覆盖 · 规则在线更新 · DNS 上
 ├── 一键检测修复.cmd                 双击入口（自动提权）
 ├── guardian.config.example.json    配置模板（真配置不提交）
 ├── 01-scripts/
+│   ├── claude-env.ps1              系统环境脚本（时区/语言/IPv6/浏览器）
+│   ├── claude-env-browser.ps1      浏览器语言读写与校验
+│   ├── safe-apply.ps1              安全变更包装器（死手开关）
+│   ├── safe-rollback-watchdog.ps1  独立回滚看门狗
 │   ├── claude-guardian.ps1         主脚本：检测/修复/回滚/迁移/注册
 │   ├── guardian-boot.ps1           开机静默自检
 │   ├── claude-guard-v5.ps1         出口守护（1 秒级）
@@ -143,7 +190,11 @@ Clash 模式 · 出口组 · 核心域名覆盖 · 规则在线更新 · DNS 上
 │   ├── firefox-user.js             Firefox 隐私与字体加固
 │   ├── chrome-policies.reg         Chrome 企业策略
 │   └── chrome-font-spoof/          字体指纹伪装扩展
+├── 03-server/
+│   ├── update-ai-whitelist.py      线路机 AI 白名单自动更新（systemd timer）
+│   └── landing-ai-only.sh          落地侧 AI-only 白名单脚本
 └── 04-docs/
+    ├── 订阅配置说明.md             ★ 订阅要写什么（AI-UK/规则/DNS）
     ├── 经验总纲.md                 判定原理、踩坑记录、维护手册
     └── 迁移指南.md                 换电脑的完整步骤
 ```
