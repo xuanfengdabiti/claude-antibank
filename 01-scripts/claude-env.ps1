@@ -1,4 +1,4 @@
-# claude-env.ps1 —— 只改 Windows 系统层（不碰 Clash）
+﻿# claude-env.ps1 —— 只改 Windows 系统层（不碰 Clash）
 #
 #   -Check            只读体检
 #   -Backup           采集当前系统原值
@@ -198,6 +198,12 @@ if ($Check -or (-not $Apply)) {
     $dc = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -ErrorAction SilentlyContinue).DisabledComponents
     $bound = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike 'Loopback*' })
     Log ("IPv6: DisabledComponents={0}, 仍绑定 {1} 个网卡" -f $dc, $bound.Count)
+    # strict-route（只读，从 mihomo 运行态读取）
+    try {
+        $rtPath = 'C:\ProgramData\clash-verge-service\users\<USER-HASH>\runtime\config.yaml'
+        $strict = Select-String -Path $rtPath -Pattern '^\s+strict-route:\s*(\w+)' -ErrorAction SilentlyContinue | Select-Object -First 1
+        Log ("TUN strict-route: {0}" -f $(if ($strict) { $strict.Matches[0].Groups[1].Value } else { '未设置' }))
+    } catch {}
     $dnsList = @(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses -and $_.InterfaceAlias -notmatch 'Meta' })
     foreach ($d in $dnsList) { Log ("DNS [{0}]: {1}" -f $d.InterfaceAlias, ($d.ServerAddresses -join ', ')) }
     Log '=== 浏览器 ==='
@@ -236,7 +242,9 @@ $lines += "Set-TimeZone -Id '$TargetTz' -ErrorAction SilentlyContinue"
 $lines += "Set-Culture '$TargetCulture' -ErrorAction SilentlyContinue"
 $lines += "Set-WinSystemLocale '$TargetCulture' -ErrorAction SilentlyContinue"
 $lines += "Set-WinUILanguageOverride -Language '$TargetLang' -ErrorAction SilentlyContinue"
-$lines += "Disable-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue"
+$lines += "Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | "
+$lines += "  Where-Object { $_.Enabled -and $_.Name -notlike 'Meta*' -and $_.Name -notlike 'Loopback*' } | "
+$lines += "  ForEach-Object { Disable-NetAdapterBinding -Name $($_.Name) -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }"
 $lines += "Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value 255 -Type DWord -ErrorAction SilentlyContinue"
 foreach ($t in $targets) {
     $exe = $t.Exe.Replace("'", "''")
