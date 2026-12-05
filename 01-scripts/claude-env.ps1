@@ -139,6 +139,16 @@ function New-EnvBackup {
         ipv6Bindings = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | ForEach-Object { @{ name = $_.Name; enabled = $_.Enabled } })
         dns          = @(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { @{ iface = $_.InterfaceAlias; servers = @($_.ServerAddresses) } })
         browsers     = @(Get-Browsers | ForEach-Object { @{ name = $_.Name; exe = $_.Exe; type = $_.Type; lang = $_.Current } })
+        location     = @{
+            disableLocation = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' -Name DisableLocation -ErrorAction SilentlyContinue).DisableLocation
+            disableProvider = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' -Name DisableWindowsLocationProvider -ErrorAction SilentlyContinue).DisableWindowsLocationProvider
+            consent         = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name Value -ErrorAction SilentlyContinue).Value
+            nonPackaged     = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged' -Name Value -ErrorAction SilentlyContinue).Value
+            sensorState     = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}' -Name SensorPermissionState -ErrorAction SilentlyContinue).SensorPermissionState
+            lfsvcConfig     = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration' -Name Configuration -ErrorAction SilentlyContinue).Configuration
+            chromeGeo       = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome' -Name DefaultGeolocationSetting -ErrorAction SilentlyContinue).DefaultGeolocationSetting
+            edgeGeo         = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name DefaultGeolocationSetting -ErrorAction SilentlyContinue).DefaultGeolocationSetting
+        }
         firefoxUserJs = @{}
     }
     $profiles = Join-Path $env:APPDATA 'Mozilla\Firefox\Profiles'
@@ -205,6 +215,23 @@ function Restore-Env($dir) {
             else { Disable-NetAdapterBinding -Name $b.name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }
         } catch {}
     }
+
+    # 定位
+    try {
+        $loc = $s.location
+        if ($loc) {
+            $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors'
+            if ($null -ne $loc.disableLocation) { Set-ItemProperty $k -Name DisableLocation -Value ([int]$loc.disableLocation) -Type DWord -ErrorAction SilentlyContinue }
+            if ($null -ne $loc.disableProvider) { Set-ItemProperty $k -Name DisableWindowsLocationProvider -Value ([int]$loc.disableProvider) -Type DWord -ErrorAction SilentlyContinue }
+            $ck = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location'
+            if ($loc.consent) { Set-ItemProperty $ck -Name Value -Value $loc.consent -Type String -ErrorAction SilentlyContinue }
+            if ($loc.nonPackaged) { Set-ItemProperty (Join-Path $ck 'NonPackaged') -Name Value -Value $loc.nonPackaged -Type String -ErrorAction SilentlyContinue }
+            if ($null -ne $loc.sensorState) { Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}' -Name SensorPermissionState -Value ([int]$loc.sensorState) -Type DWord -ErrorAction SilentlyContinue }
+            if ($loc.lfsvcConfig) { Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration' -Name Configuration -Value $loc.lfsvcConfig -Type String -ErrorAction SilentlyContinue }
+            if ($null -ne $loc.chromeGeo) { Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome' -Name DefaultGeolocationSetting -Value ([int]$loc.chromeGeo) -Type DWord -ErrorAction SilentlyContinue }
+            if ($null -ne $loc.edgeGeo) { Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name DefaultGeolocationSetting -Value ([int]$loc.edgeGeo) -Type DWord -ErrorAction SilentlyContinue }
+        }
+    } catch {}
 
     # Firefox user.js 原文
     foreach ($p in $s.firefoxUserJs.PSObject.Properties) {
@@ -311,6 +338,14 @@ $applyLines += "Set-WinUILanguageOverride -Language '$TargetLang' -ErrorAction S
 # 单引号：保证 $_ 原样写入子脚本，不在父脚本里被求值
 $applyLines += 'Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike "Meta*" -and $_.Name -notlike "Loopback*" } | ForEach-Object { Disable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }'
 $applyLines += "Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value 255 -Type DWord -ErrorAction SilentlyContinue"
+# 定位：默认位置=伯明翰；关闭真实定位（避免拿到中国坐标）；浏览器拒绝定位
+$applyLines += "New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' -Force | Out-Null"
+$applyLines += "Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' -Name DisableLocation -Value 1 -Type DWord"
+$applyLines += "New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration' -Force | Out-Null"
+$applyLines += 'Set-ItemProperty ''HKLM:\SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration'' -Name Configuration -Value ''{"Status":1,"DefaultLocation":{"Latitude":52.4814,"Longitude":-1.8998,"Altitude":0,"Accuracy":50}}'' -Type String'
+$applyLines += "Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' -Name Value -Value 'Deny' -Type String -ErrorAction SilentlyContinue"
+$applyLines += "Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged' -Name Value -Value 'Deny' -Type String -ErrorAction SilentlyContinue"
+foreach ($br in @('Google\Chrome','Microsoft\Edge')) { $applyLines += "Set-ItemProperty 'HKLM:\SOFTWARE\Policies\$br' -Name DefaultGeolocationSetting -Value 2 -Type DWord -ErrorAction SilentlyContinue" }
 foreach ($t in $targets) {
     $applyLines += ('& "{0}" -Name "{1}" -Exe "{2}" -Type "{3}" -Lang "{4}"' -f $browserScript, $t.Name, $t.Exe, $t.Type, $TargetLang)
 }
@@ -318,7 +353,9 @@ Set-Content -Path $applyScript -Value $applyLines -Encoding UTF8
 
 $targetNames = ($targets | ForEach-Object { $_.Name }) -join ','
 $verifyScript = Join-Path $PSScriptRoot 'claude-env-verify.ps1'
-$verifyCmd = ('powershell -NoProfile -ExecutionPolicy Bypass -File "{0}" -Targets "{1}" -Lang {2} -Tz "{3}" -Culture "{4}"' -f $verifyScript, $targetNames, $TargetLang, $TargetTz, $TargetCulture)
+$vArgs = ('-Lang {0} -Tz "{1}" -Culture "{2}"' -f $TargetLang, $TargetTz, $TargetCulture)
+if ($targetNames) { $vArgs = ('-Targets "{0}" ' -f $targetNames) + $vArgs }
+$verifyCmd = ('powershell -NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $verifyScript, $vArgs)
 $restoreCmd = ('powershell -NoProfile -ExecutionPolicy Bypass -File "{0}" -Restore' -f $PSCommandPath)
 
 Log ("开始应用：时区/区域/语言/IPv6；浏览器 {0}" -f $(if ($targets.Count) { ($targets | ForEach-Object { $_.Name }) -join '、' } else { '无' }))
