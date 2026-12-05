@@ -1,10 +1,9 @@
-# safe-rollback-watchdog.ps1 —— 独立看门狗：超时未确认就自动还原
+﻿# safe-rollback-watchdog.ps1 —— 独立看门狗：超时未确认就自动还原
 # 由 safe-apply.ps1 以独立进程启动；即使主脚本崩溃/断网也能执行回滚。
 
 param(
     [Parameter(Mandatory = $true)][string]$BakDir,
-    [Parameter(Mandatory = $true)][string]$Deadline,
-    [string]$RestoreCommand = ''
+    [Parameter(Mandatory = $true)][string]$Deadline
 )
 
 $ErrorActionPreference = 'Continue'
@@ -38,8 +37,16 @@ if (Test-Path $man) {
         try { Copy-Item $i.bak $i.src -Force; Log ("restored " + $i.src) } catch { Log ("restore failed " + $i.src + " " + $_.Exception.Message) }
     }
 }
-if ($RestoreCommand) {
-    try { Invoke-Expression $RestoreCommand | Out-Null; Log 'post-restore command ok' } catch { Log ('post-restore failed: ' + $_.Exception.Message) }
+$restoreFile = Join-Path $BakDir 'restore.txt'
+if (Test-Path $restoreFile) {
+    $rc = (Get-Content $restoreFile -Raw).Trim()
+    if ($rc) {
+        try {
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($rc))
+            Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$b64) -Wait -WindowStyle Hidden | Out-Null
+            Log 'post-restore command ok'
+        } catch { Log ('post-restore failed: ' + $_.Exception.Message) }
+    }
 }
 Set-Content $marker 'rolled-back' -Encoding ASCII
 Log 'rollback done'

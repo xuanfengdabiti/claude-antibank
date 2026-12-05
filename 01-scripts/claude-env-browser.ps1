@@ -1,4 +1,4 @@
-# claude-env-browser.ps1 —— 单个浏览器的语言设置 / 校验
+﻿# claude-env-browser.ps1 —— 单个浏览器的语言设置 / 校验
 param(
     [string]$Name = '',
     [string]$Exe = '',

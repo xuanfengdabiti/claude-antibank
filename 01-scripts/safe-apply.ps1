@@ -1,4 +1,4 @@
-# safe-apply.ps1 —— 带"死手开关"的安全变更包装器
+﻿# safe-apply.ps1 —— 带"死手开关"的安全变更包装器
 #
 # 用法：
 #   safe-apply.ps1 -Name "改DNS" `
@@ -26,7 +26,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Root = '<INSTALL_DIR>'
+$Root = Split-Path $PSScriptRoot -Parent
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $BakDir = Join-Path $Root "backups\$Name-$Stamp"
 New-Item -ItemType Directory -Force -Path $BakDir | Out-Null
@@ -45,13 +45,15 @@ $marker = Join-Path $BakDir 'status.txt'
 Set-Content $marker 'pending' -Encoding ASCII
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 
+# 恢复命令写入文件，避免引号在进程参数里被拆坏
+Set-Content -Path (Join-Path $BakDir 'restore.txt') -Value $RestoreCommand -Encoding UTF8
+
 $watchdog = Join-Path $PSScriptRoot 'safe-rollback-watchdog.ps1'
 Start-Process -FilePath 'powershell.exe' -ArgumentList @(
     '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
-    '-File', "`"$watchdog`"",
-    '-BakDir', "`"$BakDir`"",
-    '-Deadline', "`"$($deadline.ToString('o'))`"",
-    '-RestoreCommand', "`"$RestoreCommand`""
+    '-File', ('"' + $watchdog + '"'),
+    '-BakDir', ('"' + $BakDir + '"'),
+    '-Deadline', ('"' + $deadline.ToString('o') + '"')
 ) -WindowStyle Hidden | Out-Null
 
 function Invoke-Child([string]$cmd) {

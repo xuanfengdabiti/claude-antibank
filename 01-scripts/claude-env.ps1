@@ -14,6 +14,7 @@ param(
     [switch]$Restore,
     [string]$BrowserSel = '',
     [switch]$Silent,
+    [switch]$DryRun,
     [int]$TimeoutSec = 120
 )
 
@@ -155,29 +156,73 @@ function New-EnvBackup {
 function Restore-Env($dir) {
     $f = Join-Path $dir 'state.json'
     if (-not (Test-Path $f)) { Log '备份不存在'; return $false }
-    $s = Get-Content $f -Raw | ConvertFrom-Json
+    $s = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json
+
     try { Set-TimeZone -Id $s.timezone -ErrorAction SilentlyContinue } catch {}
     try { Set-Culture $s.culture -ErrorAction SilentlyContinue } catch {}
     try { Set-WinSystemLocale $s.systemLocale -ErrorAction SilentlyContinue } catch {}
     try { if ($s.uiOverride) { Set-WinUILanguageOverride -Language $s.uiOverride } else { Set-WinUILanguageOverride } } catch {}
+
+    # 语言列表：注意 ConvertFrom-Json 单元素时会退化成字符串
     try {
-        $list = New-WinUserLanguageList $s.languages[0]
-        foreach ($l in $s.languages | Select-Object -Skip 1) { $list.Add($l) }
-        Set-WinUserLanguageList $list -Force
+        $langs = @($s.languages)
+        if ($langs.Count -gt 0 -and $langs[0]) {
+            $list = New-WinUserLanguageList $langs[0]
+            if ($langs.Count -gt 1) {
+                for ($i = 1; $i -lt $langs.Count; $i++) { $list.Add($langs[$i]) }
+            }
+            Set-WinUserLanguageList $list -Force
+        }
     } catch {}
-    try { Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value ([int]$s.disabledComponents) -Type DWord } catch {}
-    foreach ($b in $s.ipv6Bindings) {
-        try { if ($b.enabled) { Enable-NetAdapterBinding -Name $b.name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue } else { Disable-NetAdapterBinding -Name $b.name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue } } catch {}
+
+    # IPv6 注册表：只有备份里确实有值才写回
+    try {
+        if ($null -ne $s.disabledComponents) {
+            Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value ([int]$s.disabledComponents) -Type DWord
+        }
+    } catch {}
+
+    # IPv6 每张网卡的绑定状态
+    foreach ($b in @($s.ipv6Bindings)) {
+        try {
+            if ($b.enabled) { Enable-NetAdapterBinding -Name $b.name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }
+            else { Disable-NetAdapterBinding -Name $b.name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }
+        } catch {}
     }
+
+    # Firefox user.js 原文
     foreach ($p in $s.firefoxUserJs.PSObject.Properties) {
-        Set-Content -Path $p.Name -Value $p.Value -Encoding UTF8
+        try { Set-Content -Path $p.Name -Value $p.Value -Encoding UTF8 } catch {}
     }
+
+    # 浏览器语言（Chromium 系策略）
+    foreach ($br in @($s.browsers)) {
+        try {
+            if ($br.type -eq 'firefox') { continue }
+            $vendor = switch -Regex ($br.name) {
+                'Chrome'  { 'Google\Chrome' }
+                'Edge'    { 'Microsoft\Edge' }
+                'Brave'   { 'BraveSoftware\Brave' }
+                'Vivaldi' { 'Vivaldi' }
+                'Opera'   { 'Opera Software\Opera' }
+                default   { $br.name }
+            }
+            $key = "HKLM:\SOFTWARE\Policies\$vendor"
+            if ($br.lang -and $br.lang -notmatch '^\(') {
+                New-Item -Path $key -Force | Out-Null
+                Set-ItemProperty -Path $key -Name 'ApplicationLocaleValue' -Value $br.lang -Type String
+            } else {
+                Remove-ItemProperty -Path $key -Name 'ApplicationLocaleValue' -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+
     Log "已按备份还原: $dir（时区/语言需注销重登生效）"
     return $true
 }
 
 # ===== 主流程 =====
-$latest = Get-ChildItem $BakRoot -Directory -Filter 'env-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+$latest = Get-ChildItem $BakRoot -Directory -Filter 'env-2*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
 if ($Restore) {
     if (-not $latest) { Log '没有可用备份'; exit 1 }
     Restore-Env $latest.FullName | Out-Null
@@ -196,11 +241,11 @@ if ($Check -or (-not $Apply)) {
     $langs = (Get-WinUserLanguageList).LanguageTag -join ','
     Log ("语言列表: {0}" -f $langs)
     $dc = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -ErrorAction SilentlyContinue).DisabledComponents
-    $bound = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike 'Loopback*' })
+    $bound = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike 'Meta*' -and $_.Name -notlike 'Loopback*' })
     Log ("IPv6: DisabledComponents={0}, 仍绑定 {1} 个网卡" -f $dc, $bound.Count)
     # strict-route（只读，从 mihomo 运行态读取）
     try {
-        $rtPath = 'C:\ProgramData\clash-verge-service\users\<USER-HASH>\runtime\config.yaml'
+        $rtPath = (Get-ChildItem 'C:\ProgramData\clash-verge-service\users\*\runtime\config.yaml' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
         $strict = Select-String -Path $rtPath -Pattern '^\s+strict-route:\s*(\w+)' -ErrorAction SilentlyContinue | Select-Object -First 1
         Log ("TUN strict-route: {0}" -f $(if ($strict) { $strict.Matches[0].Groups[1].Value } else { '未设置' }))
     } catch {}
@@ -214,6 +259,9 @@ if ($Check -or (-not $Apply)) {
 }
 
 # ===== Apply =====
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Log '需要管理员权限才能修改系统设置'; exit 1 }
+
 if (-not $Silent -and -not $BrowserSel) {
     Write-Host ''
     Write-Host '检测到以下浏览器：'
@@ -235,29 +283,45 @@ elseif ($sel) {
     }
 }
 
+$browserScript = Join-Path $PSScriptRoot 'claude-env-browser.ps1'
 $backupDir = New-EnvBackup
 $applyScript = Join-Path $env:TEMP ('env-apply-' + [guid]::NewGuid().ToString('N') + '.ps1')
-$lines = @()
-$lines += "Set-TimeZone -Id '$TargetTz' -ErrorAction SilentlyContinue"
-$lines += "Set-Culture '$TargetCulture' -ErrorAction SilentlyContinue"
-$lines += "Set-WinSystemLocale '$TargetCulture' -ErrorAction SilentlyContinue"
-$lines += "Set-WinUILanguageOverride -Language '$TargetLang' -ErrorAction SilentlyContinue"
-$lines += "Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | "
-$lines += "  Where-Object { $_.Enabled -and $_.Name -notlike 'Meta*' -and $_.Name -notlike 'Loopback*' } | "
-$lines += "  ForEach-Object { Disable-NetAdapterBinding -Name $($_.Name) -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }"
-$lines += "Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value 255 -Type DWord -ErrorAction SilentlyContinue"
-foreach ($t in $targets) {
-    $exe = $t.Exe.Replace("'", "''")
-    $lines += "& '$PSScriptRoot\..\claude-env-browser.ps1' -Name '$($t.Name)' -Exe '$exe' -Type '$($t.Type)' -Lang '$TargetLang'"
-}
-Set-Content -Path $applyScript -Value $lines -Encoding UTF8
 
-$verify = "& '$PSScriptRoot\..\claude-env-browser.ps1' -Verify -Targets '$((($targets | ForEach-Object { $_.Name }) -join ','))' -Lang '$TargetLang'"
+$applyLines = @()
+$applyLines += "Set-TimeZone -Id '$TargetTz' -ErrorAction SilentlyContinue"
+$applyLines += "Set-Culture '$TargetCulture' -ErrorAction SilentlyContinue"
+$applyLines += "Set-WinSystemLocale '$TargetCulture' -ErrorAction SilentlyContinue"
+$applyLines += "Set-WinUILanguageOverride -Language '$TargetLang' -ErrorAction SilentlyContinue"
+# 单引号：保证 $_ 原样写入子脚本，不在父脚本里被求值
+$applyLines += 'Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike "Meta*" -and $_.Name -notlike "Loopback*" } | ForEach-Object { Disable-NetAdapterBinding -Name $_.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue }'
+$applyLines += "Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value 255 -Type DWord -ErrorAction SilentlyContinue"
+foreach ($t in $targets) {
+    $applyLines += ('& "{0}" -Name "{1}" -Exe "{2}" -Type "{3}" -Lang "{4}"' -f $browserScript, $t.Name, $t.Exe, $t.Type, $TargetLang)
+}
+Set-Content -Path $applyScript -Value $applyLines -Encoding UTF8
+
+$targetNames = ($targets | ForEach-Object { $_.Name }) -join ','
+$verifyScript = Join-Path $PSScriptRoot 'claude-env-verify.ps1'
+$verifyCmd = ('powershell -NoProfile -ExecutionPolicy Bypass -File "{0}" -Targets "{1}" -Lang {2} -Tz "{3}" -Culture "{4}"' -f $verifyScript, $targetNames, $TargetLang, $TargetTz, $TargetCulture)
+$restoreCmd = ('powershell -NoProfile -ExecutionPolicy Bypass -File "{0}" -Restore' -f $PSCommandPath)
+
+Log ("开始应用：时区/区域/语言/IPv6；浏览器 {0}" -f $(if ($targets.Count) { ($targets | ForEach-Object { $_.Name }) -join '、' } else { '无' }))
+if ($DryRun) {
+    Write-Host '--- 将执行的 apply 脚本 ---'
+    $applyLines | ForEach-Object { Write-Host ('  ' + $_) }
+    Write-Host ('--- verify: ' + $verifyCmd)
+    Write-Host ('--- restore: ' + $restoreCmd)
+    exit 0
+}
 
 $safe = Join-Path $PSScriptRoot 'safe-apply.ps1'
 & $safe -Name 'env-apply' -Files @((Join-Path $backupDir 'state.json')) `
-    -ApplyCommand "powershell -NoProfile -ExecutionPolicy Bypass -File `"$applyScript`"" `
-    -VerifyCommand "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\..\claude-env-browser.ps1`" -Verify -Targets `"$(($targets | ForEach-Object { $_.Name }) -join ',')`" -Lang $TargetLang" `
+    -ApplyCommand ('powershell -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $applyScript) `
+    -VerifyCommand $verifyCmd `
+    -RestoreCommand $restoreCmd `
     -TimeoutSec $TimeoutSec
 
-Log '完成（时区/语言需注销重登生效）'
+$rc = $LASTEXITCODE
+Remove-Item $applyScript -Force -ErrorAction SilentlyContinue
+if ($rc -eq 0) { Log '完成（时区/语言需注销重登生效）' } else { Log '失败，已自动回滚（见 backups\env-apply-*）' }
+exit $rc
