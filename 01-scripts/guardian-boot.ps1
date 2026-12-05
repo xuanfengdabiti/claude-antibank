@@ -10,5 +10,6 @@ while ((Get-Date) -lt $deadline) {
     } catch {}
     Start-Sleep -Seconds 3
 }
-Add-Content -Path '<INSTALL_DIR>\logs\guardian.log' -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + " boot: clash ready=$ready") -Encoding UTF8
-powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File '<INSTALL_DIR>\01-scripts\claude-guardian.ps1' -Apply -Silent
+$Root = Split-Path $PSScriptRoot -Parent
+Add-Content -Path (Join-Path $Root 'logs\guardian.log') -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + " boot: clash ready=$ready") -Encoding UTF8
+powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'claude-guardian.ps1') -Apply -Silent

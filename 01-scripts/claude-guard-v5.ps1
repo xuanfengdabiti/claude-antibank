@@ -24,13 +24,22 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$logPath   = '<INSTALL_DIR>\logs\claude-guard.log'
-$statePath = '<INSTALL_DIR>\logs\claude-guard.state'
-$hbPath    = '<INSTALL_DIR>\logs\claude-guard.heartbeat'
-$claudeExe = '%LOCALAPPDATA%\AnthropicClaude\claude.exe'
-$proxyPort = 7897
-$ctrl      = 'http://127.0.0.1:9097'
-$ctrlAuth  = 'Bearer <CONTROLLER_SECRET>'
+
+# 读取 guardian.config.json（换机器/改端口/改密钥都能自动跟上）
+$Root = Split-Path $PSScriptRoot -Parent
+$cfgPath = Join-Path $Root 'guardian.config.json'
+$cfg = $null
+if (Test-Path $cfgPath) { try { $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+
+$logPath   = Join-Path $Root 'logs\claude-guard.log'
+$statePath = Join-Path $Root 'logs\claude-guard.state'
+$hbPath    = Join-Path $Root 'logs\claude-guard.heartbeat'
+$claudeExe = if ($cfg -and $cfg.claudeExe) { $cfg.claudeExe } else { Join-Path $env:LOCALAPPDATA 'AnthropicClaude\claude.exe' }
+$proxyPort = if ($cfg -and $cfg.proxyPort) { [int]$cfg.proxyPort } else { 7897 }
+$ctrlHost  = if ($cfg -and $cfg.controller) { $cfg.controller } else { '127.0.0.1:9097' }
+$ctrl      = 'http://' + $ctrlHost
+$secret    = if ($cfg -and $cfg.secret) { $cfg.secret } else { '' }
+$ctrlAuth  = 'Bearer ' + $secret
 $fwRule    = 'ClaudeGuard-Block-claude'
 $tunName   = 'Meta'
 

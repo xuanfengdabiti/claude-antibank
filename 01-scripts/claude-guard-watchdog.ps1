@@ -1,5 +1,6 @@
 ﻿# claude-guard-watchdog.ps1 —— 每分钟检查两个守护的心跳，不新鲜就拉起来
-$log = "<INSTALL_DIR>\logs\claude-guard.log"
+$Root = Split-Path $PSScriptRoot -Parent
+$log = Join-Path $Root 'logs\claude-guard.log'
 $now = Get-Date
 
 function Stale([string]$path, [int]$sec) {
@@ -11,8 +12,8 @@ function Stale([string]$path, [int]$sec) {
 }
 
 $checks = @(
-    @{ Task = 'ClaudeGuard';   Hb = '<INSTALL_DIR>\logs\claude-guard.heartbeat'; Sec = 45 },
-    @{ Task = 'ClaudeWsWatch'; Hb = '<INSTALL_DIR>\logs\ws-watch.heartbeat';      Sec = 30 }
+    @{ Task = 'ClaudeGuard';   Hb = (Join-Path $Root 'logs\claude-guard.heartbeat'); Sec = 45 },
+    @{ Task = 'ClaudeWsWatch'; Hb = (Join-Path $Root 'logs\ws-watch.heartbeat');      Sec = 30 }
 )
 foreach ($c in $checks) {
     if (Stale $c.Hb $c.Sec) {

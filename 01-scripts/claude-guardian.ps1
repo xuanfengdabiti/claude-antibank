@@ -561,12 +561,12 @@ foreach ($svc in @(@('dnsFilter', 53), @('geoProvider', 8899))) {
 
 # 7. IPv6
 $dc = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -ErrorAction SilentlyContinue).DisabledComponents
-$boundList = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike 'Loopback*' })
+$boundList = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike 'Meta*' -and $_.Name -notlike 'Loopback*' })
 if ($dc -eq 255 -and $boundList.Count -eq 0) { Add-Result 'IPv6 禁用' 'PASS' 'DisabledComponents=0xFF，所有网卡已解绑' }
 elseif ($Apply) {
     foreach ($b in $boundList) { try { Disable-NetAdapterBinding -Name $b.Name -ComponentID ms_tcpip6 -ErrorAction Stop } catch {} }
     try { Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value 255 -Type DWord } catch {}
-    $left = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike 'Loopback*' }).Count
+    $left = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -and $_.Name -notlike 'Meta*' -and $_.Name -notlike 'Loopback*' }).Count
     Add-Result 'IPv6 禁用' ($(if ($left -eq 0) { 'FIXED' } else { 'WARN' })) ("已解绑 $($boundList.Count) 个网卡，剩余 $left 个")
     $script:changed = $true
 } else { Add-Result 'IPv6 禁用' 'WARN' "DisabledComponents=$dc，仍绑定网卡 $($boundList.Count) 个" }
