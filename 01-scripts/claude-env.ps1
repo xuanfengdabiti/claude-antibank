@@ -134,7 +134,7 @@ function New-EnvBackup {
         culture      = (Get-Culture).Name
         systemLocale = (Get-WinSystemLocale).Name
         uiOverride   = (Get-WinUILanguageOverride)
-        languages    = @((Get-WinUserLanguageList) | ForEach-Object { $_.LanguageTag })
+        languages    = @((Get-WinUserLanguageList) | ForEach-Object { @{ tag = $_.LanguageTag; tips = @($_.InputMethodTips) } })
         disabledComponents = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -ErrorAction SilentlyContinue).DisabledComponents
         ipv6Bindings = @(Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | ForEach-Object { @{ name = $_.Name; enabled = $_.Enabled } })
         dns          = @(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | ForEach-Object { @{ iface = $_.InterfaceAlias; servers = @($_.ServerAddresses) } })
@@ -163,15 +163,31 @@ function Restore-Env($dir) {
     try { Set-WinSystemLocale $s.systemLocale -ErrorAction SilentlyContinue } catch {}
     try { if ($s.uiOverride) { Set-WinUILanguageOverride -Language $s.uiOverride } else { Set-WinUILanguageOverride } } catch {}
 
-    # 语言列表：注意 ConvertFrom-Json 单元素时会退化成字符串
+    # 语言列表：优先按备份里的 InputMethodTips 精确还原（否则会退回系统默认输入法）
     try {
         $langs = @($s.languages)
-        if ($langs.Count -gt 0 -and $langs[0]) {
-            $list = New-WinUserLanguageList $langs[0]
-            if ($langs.Count -gt 1) {
-                for ($i = 1; $i -lt $langs.Count; $i++) { $list.Add($langs[$i]) }
+        if ($langs.Count -gt 0) {
+            if ($langs[0] -is [string]) {
+                # 旧格式：只有 tag，没有 tips
+                $list = New-WinUserLanguageList $langs[0]
+                if ($langs.Count -gt 1) { for ($i = 1; $i -lt $langs.Count; $i++) { $list.Add($langs[$i]) } }
+            } else {
+                $list = $null
+                foreach ($l in $langs) {
+                    if (-not $l.tag) { continue }
+                    $tmp = New-WinUserLanguageList $l.tag
+                    $tmp[0].InputMethodTips.Clear()
+                    $tips = @($l.tips)
+                    if ($tips.Count -eq 0) {
+                        # 没记录 tips 时保留系统默认
+                        $tmp = New-WinUserLanguageList $l.tag
+                    } else {
+                        foreach ($t in $tips) { if ($t) { $tmp[0].InputMethodTips.Add([string]$t) } }
+                    }
+                    if ($null -eq $list) { $list = $tmp } else { $list.Add($tmp[0]) }
+                }
             }
-            Set-WinUserLanguageList $list -Force
+            if ($list) { Set-WinUserLanguageList $list -Force }
         }
     } catch {}
 
