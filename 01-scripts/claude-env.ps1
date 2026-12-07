@@ -307,7 +307,10 @@ if (-not $isAdmin) { Log '需要管理员权限才能修改系统设置'; exit 1
 
 $sel = $BrowserSel
 $needPrompt = $false
-if ($sel -eq 'auto') {
+if ($detected.Count -eq 0) {
+    $sel = ''
+    Write-Host '未检测到浏览器，跳过浏览器语言设置'
+} elseif ($sel -eq 'auto') {
     if ($detected.Count -eq 1) {
         $sel = '1'
         Write-Host ('检测到 1 个浏览器：' + $detected[0].Name + '，自动应用')
