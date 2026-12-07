@@ -1,5 +1,6 @@
 prepend:
 - PROCESS-NAME,claude.exe,AI-UK
+- PROCESS-PATH-REGEX,(?i)\\AnthropicClaude\\claude\.exe$,AI-UK
 - DOMAIN-SUFFIX,anthropic.com,AI-UK
 - DOMAIN-SUFFIX,claude.ai,AI-UK
 - DOMAIN-SUFFIX,claude.com,AI-UK

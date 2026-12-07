@@ -2,7 +2,6 @@ prepend:
 - name: AI-UK
   type: select
   proxies:
-  - 🇬🇧 ISP-UK-BT-Chen
   - YG-personal-UK
 append: []
 delete: []

@@ -1,8 +1,6 @@
 profile:
   store-selected: true
-ipv6: false
 dns:
-  ipv6: false
   prefer-h3: false
   nameserver-policy:
     +.openai.com: &id001
