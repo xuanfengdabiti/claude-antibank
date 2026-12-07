@@ -495,10 +495,9 @@ function Invoke-SystemEnv {
     Write-Log '系统环境：正在应用时区/区域/语言/IPv6/定位/浏览器语言...'
     $ea = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $envScript, '-Apply', '-BrowserSel', 'auto')
     if ($Silent) { $ea += '-Silent' }
-    $out = & powershell @ea 2>&1
+    & powershell @ea
     $rc = $LASTEXITCODE
-    $tail = (@($out) | Select-Object -Last 2) -join ' | '
-    Add-Result '系统环境' ($(if ($rc -eq 0) { 'FIXED' } else { 'FAIL' })) $tail
+    Add-Result '系统环境' ($(if ($rc -eq 0) { 'FIXED' } else { 'FAIL' })) ('退出码 ' + $rc)
     if ($rc -eq 0) { $script:changed = $true }
 }
 

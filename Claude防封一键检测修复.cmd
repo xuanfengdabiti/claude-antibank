@@ -40,8 +40,8 @@ echo.
 echo [Basic] starting...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%01-scripts\claude-guardian.ps1" -Apply -DeployMode Basic
 echo.
-echo [Basic] done. Press any key to close.
-pause >nul
+echo [Basic] done. Closing in 10 seconds...
+timeout /t 10 >nul
 exit /b
 
 :home
@@ -54,6 +54,6 @@ if not exist "%ROOT%01-scripts\ai-node.json" (
 echo [Home] starting...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%01-scripts\claude-guardian.ps1" -Apply -DeployMode HomeNode
 echo.
-echo [Home] done. Press any key to close.
-pause >nul
+echo [Home] done. Closing in 10 seconds...
+timeout /t 10 >nul
 exit /b

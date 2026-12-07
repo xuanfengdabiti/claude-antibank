@@ -313,13 +313,17 @@ if ($detected.Count -eq 0) {
 } elseif ($sel -eq 'auto') {
     if ($detected.Count -eq 1) {
         $sel = '1'
-        Write-Host ('检测到 1 个浏览器：' + $detected[0].Name + '，自动应用')
+        Write-Host '检测到浏览器：'
+        Write-Host ('  [1] ' + $detected[0].Name + '  当前语言=' + $detected[0].Current)
+        Write-Host '只有 1 个，自动应用'
     } elseif ($Silent) { $sel = '' }
     else { $needPrompt = $true }
 } elseif (-not $Silent -and -not $sel) {
     if ($detected.Count -eq 1) {
         $sel = '1'
-        Write-Host ('检测到 1 个浏览器：' + $detected[0].Name + '，自动应用')
+        Write-Host '检测到浏览器：'
+        Write-Host ('  [1] ' + $detected[0].Name + '  当前语言=' + $detected[0].Current)
+        Write-Host '只有 1 个，自动应用'
     } else { $needPrompt = $true }
 }
 
