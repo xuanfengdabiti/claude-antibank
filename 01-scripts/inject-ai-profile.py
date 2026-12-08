@@ -16,7 +16,7 @@ BUILTIN = {
 
 AI_RULES = [
  "PROCESS-NAME,claude.exe,AI-UK",
- "PROCESS-PATH-REGEX,(?i)\\\\AnthropicClaude\\\\claude\\.exe$,AI-UK",
+ r"PROCESS-PATH-REGEX,(?i)\\AnthropicClaude\\claude\.exe$,AI-UK",
  "DOMAIN-SUFFIX,anthropic.com,AI-UK","DOMAIN-SUFFIX,claude.ai,AI-UK","DOMAIN-SUFFIX,claude.com,AI-UK",
  "DOMAIN-SUFFIX,clau.de,AI-UK","DOMAIN-SUFFIX,claudemcpclient.com,AI-UK","DOMAIN-SUFFIX,claudemcpcontent.com,AI-UK",
  "DOMAIN-SUFFIX,claudeusercontent.com,AI-UK","DOMAIN,servd-anthropic-website.b-cdn.net,AI-UK",
