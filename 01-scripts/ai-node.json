@@ -1,6 +1,7 @@
 {
   "_说明": "家宽节点填在这里，然后运行 deploy-ai.ps1。server/uuid/realityPublicKey 填 REPLACE_ME 表示暂不使用该节点。",
   "group": "AI-UK",
+  "applyTo": ["落云"],
   "nodes": [
     {
       "name": "AI-Home-UK",

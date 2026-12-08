@@ -526,11 +526,54 @@ function Invoke-Bootstrap {
 }
 
 # ---------------- 一体化：部署 AI 分组 / 规则 / DNS / 退出清理 ----------------
+function Ensure-ExternalController {
+    $vy = Join-Path (Split-Path $script:cfg.profilesDir -Parent) 'verge.yaml'
+    if (-not (Test-Path $vy)) { return }
+    $t = Get-Content $vy -Raw -Encoding UTF8
+    if ($t -notmatch 'enable_external_controller:\s*false') {
+        Add-Result 'Clash 控制器' 'PASS' 'enable_external_controller=true'
+        return
+    }
+    Add-Result 'Clash 控制器' 'WARN' '当前关闭，正在开启（否则守护无法工作）'
+    try {
+        Get-Process clash-verge -ErrorAction SilentlyContinue | Stop-Process -Force
+        Start-Sleep -Seconds 3
+        $t = $t -replace 'enable_external_controller:\s*false', 'enable_external_controller: true'
+        Set-Content -Path $vy -Value $t -Encoding UTF8 -NoNewline
+        $exe = $null
+        foreach ($c in @(
+            (Join-Path $env:ProgramFiles 'Clash Verge\clash-verge.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Clash Verge\clash-verge.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Clash Verge\clash-verge.exe'),
+            'D:\Clash Verge\clash-verge.exe'
+        )) { if ($c -and (Test-Path $c)) { $exe = $c; break } }
+        if ($exe) { Start-Process $exe; Start-Sleep -Seconds 18 }
+        $ok = $false
+        try { $ok = $null -ne (Invoke-RestMethod ($Ctrl + '/configs') -Headers $Auth -TimeoutSec 6) } catch {}
+        Add-Result 'Clash 控制器' ($(if ($ok) { 'FIXED' } else { 'FAIL' })) '已重启 Clash 并开启 9097'
+        if ($ok) { $script:scriptChanged = $true }
+    } catch { Add-Result 'Clash 控制器' 'FAIL' $_.Exception.Message }
+}
+
+function Get-CurrentProfileFile {
+    $pd = $script:cfg.profilesDir
+    $pyf = Join-Path (Split-Path $pd -Parent) 'profiles.yaml'
+    if (-not (Test-Path $pyf)) { return $null }
+    $t = Get-Content $pyf -Raw -Encoding UTF8
+    $cur = [regex]::Match($t, '(?m)^current:\s*(\S+)').Groups[1].Value
+    if (-not $cur) { return $null }
+    $idx = $t.IndexOf('- uid: ' + $cur)
+    if ($idx -lt 0) { return $null }
+    $next = $t.IndexOf("`n- uid: ", $idx + 1)
+    $block = if ($next -lt 0) { $t.Substring($idx) } else { $t.Substring($idx, $next - $idx) }
+    $m = [regex]::Match($block, '(?m)^\s+file:\s*(\S+\.yaml)\s*$')
+    if ($m.Success) { return (Join-Path $pd $m.Groups[1].Value) }
+    return $null
+}
+
 function Invoke-DeployAI {
     $nodeFile = Join-Path $PSScriptRoot 'ai-node.json'
-    $tpl = Join-Path $Root '02-browser\clash-global-script.template.js'
     $pd = $script:cfg.profilesDir
-    if (-not (Test-Path $tpl)) { Add-Result 'AI 脚本模板' 'FAIL' ('缺少: ' + $tpl); return }
     if (-not (Test-Path $pd)) { Add-Result 'AI 脚本部署' 'FAIL' ('profiles 目录不存在: ' + $pd); return }
     if (-not (Test-Path $nodeFile)) { Add-Result '节点配置' 'WARN' ('缺少 ' + $nodeFile + '，使用内置 YG 节点') }
 
@@ -589,27 +632,42 @@ function Invoke-DeployAI {
     if ($cfgNode) { foreach ($m in @($cfgNode.keepMembers)) { if ($m -and $members -notcontains $m) { $members += [string]$m } } }
     if ($members -notcontains $builtin.name -and ($nodes | Where-Object { $_.name -eq $builtin.name })) { $members += $builtin.name }
 
-    $js = Get-Content $tpl -Raw -Encoding UTF8
-    $js = $js.Replace('__NODES_JSON__', (ConvertTo-Json @($nodes) -Compress -Depth 10))
-    $js = $js.Replace('__GROUP_NAME__', $group)
-    $js = $js.Replace('__GROUP_MEMBERS_JSON__', (ConvertTo-Json @($members) -Compress -Depth 10))
-
+    # 全局脚本清空（不再对其它订阅注入）
     $dst = Join-Path $pd 'Script.js'
-    if ($DeployMode -eq 'Basic' -and (Test-Path $dst)) {
-        Add-Result 'AI 全局脚本' 'PASS' '基础模式：保留现有 AI 配置，不覆盖'
-        $old = $null
-    } else {
-        $old = if (Test-Path $dst) { Get-Content $dst -Raw -Encoding UTF8 } else { '' }
-    }
-    if ($null -ne $old -and $old -ne $js) {
-        $bak = Join-Path $Root ('backups\script-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        New-Item -ItemType Directory -Force -Path $bak | Out-Null
-        if (Test-Path $dst) { Copy-Item $dst (Join-Path $bak 'Script.js') -Force }
-        [IO.File]::WriteAllText($dst, $js, (New-Object Text.UTF8Encoding($false)))
+    $emptyJs = "// Define main function (script entry)`r`n`r`nfunction main(config, profileName) {`r`n  return config;`r`n}`r`n"
+    if ((Test-Path $dst) -and ((Get-Content $dst -Raw -Encoding UTF8) -ne $emptyJs)) {
+        $bak = Join-Path $Root ('backups\script-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.js')
+        Copy-Item $dst $bak -Force -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText($dst, $emptyJs, (New-Object Text.UTF8Encoding($false)))
         $script:scriptChanged = $true
-        Add-Result 'AI 全局脚本' 'FIXED' ('已写入，组=' + $group + ' 成员=' + ($members -join ','))
-    } elseif ($null -ne $old) {
-        Add-Result 'AI 全局脚本' 'PASS' ('已是目标内容，组=' + $group + ' 成员=' + ($members -join ','))
+    }
+
+    # 只注入当前订阅的 profile
+    $prof = Get-CurrentProfileFile
+    if (-not $prof -or -not (Test-Path $prof)) {
+        Add-Result 'AI 注入当前订阅' 'FAIL' '找不到当前订阅的 profile 文件'
+        return
+    }
+    $py = Get-PythonPath
+    if (-not $py) { Add-Result 'AI 注入当前订阅' 'FAIL' '需要 Python（PyYAML）；环境自举会安装'; return }
+    $inject = Join-Path $PSScriptRoot 'inject-ai-profile.py'
+    if (-not (Test-Path $inject)) { Add-Result 'AI 注入当前订阅' 'FAIL' '缺少 inject-ai-profile.py'; return }
+
+    $oldPyPath = $env:PYTHONPATH
+    $env:PYTHONPATH = (Join-Path $Root '05-tools\pylibs')
+    $pa = @($inject, '--profile', $prof, '--group', $group)
+    if ($DeployMode -eq 'Basic' -or -not $cfgNode) { $pa += '--builtin' } else { $pa += @('--node', $nodeFile) }
+    $hashBefore = (Get-FileHash $prof -Algorithm SHA256).Hash
+    $out = & $py @pa 2>&1
+    $rc = $LASTEXITCODE
+    $env:PYTHONPATH = $oldPyPath
+    $hashAfter = (Get-FileHash $prof -Algorithm SHA256).Hash
+    if ($rc -eq 0) {
+        $changedNow = ($hashBefore -ne $hashAfter)
+        if ($changedNow) { $script:scriptChanged = $true }
+        Add-Result 'AI 注入当前订阅' ($(if ($changedNow) { 'FIXED' } else { 'PASS' })) ((Split-Path $prof -Leaf) + ' -> ' + ($out -join ' '))
+    } else {
+        Add-Result 'AI 注入当前订阅' 'FAIL' ($out -join ' ')
     }
 
     # 退出清理任务
@@ -641,8 +699,15 @@ function Invoke-DeployAI {
 
 function Restart-ClashVerge {
     $exe = (Get-Process clash-verge -ErrorAction SilentlyContinue | Select-Object -First 1).Path
-    if (-not $exe) { $exe = 'D:\Clash Verge\clash-verge.exe' }
-    if (-not (Test-Path $exe)) { Add-Result '重启 Clash' 'WARN' '找不到 clash-verge.exe'; return $false }
+    if (-not $exe) {
+        foreach ($c in @(
+            (Join-Path $env:ProgramFiles 'Clash Verge\clash-verge.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Clash Verge\clash-verge.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Clash Verge\clash-verge.exe'),
+            'D:\Clash Verge\clash-verge.exe'
+        )) { if ($c -and (Test-Path $c)) { $exe = $c; break } }
+    }
+    if (-not $exe -or -not (Test-Path $exe)) { Add-Result '重启 Clash' 'WARN' '找不到 clash-verge.exe'; return $false }
     Get-Process clash-verge -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 3
     Start-Process $exe
@@ -731,6 +796,7 @@ if ($Setup) { Invoke-Setup }
 $script:scriptChanged = $false
 $script:deployFailed = $false
 if ($Apply -and -not $SkipBootstrap) { Invoke-Bootstrap }
+if ($Apply) { Ensure-ExternalController }
 if ($Apply -and -not $SkipEnv) { Invoke-SystemEnv }
 if ($Apply) {
     if ($DeployMode -eq 'Basic') {
