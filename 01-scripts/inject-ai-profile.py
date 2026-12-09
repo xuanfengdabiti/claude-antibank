@@ -30,6 +30,20 @@ AI_RULES = [
  "DOMAIN-SUFFIX,featureassets.org,AI-UK","DOMAIN-SUFFIX,chatgpt.livekit.cloud,AI-UK","IP-CIDR6,2607:6bc0::/32,AI-UK,no-resolve",
 ]
 
+DIRECT_RULES = [
+ "PROCESS-NAME,短剧播放器.exe,DIRECT",
+ "PROCESS-PATH-REGEX,(?i)guo-v\\d.*\\\\短剧播放器\\.exe$,DIRECT",
+ "DOMAIN-SUFFIX,snssdk.com,DIRECT",
+ "DOMAIN-SUFFIX,fqnovel.com,DIRECT",
+ "DOMAIN-SUFFIX,zijieapi.com,DIRECT",
+ "DOMAIN-SUFFIX,pstatp.com,DIRECT",
+ "DOMAIN-SUFFIX,bytedance.com,DIRECT",
+ "DOMAIN-SUFFIX,douyin.com,DIRECT",
+ "DOMAIN-SUFFIX,toutiao.com,DIRECT",
+ "DOMAIN-SUFFIX,amemv.com,DIRECT",
+ "DOMAIN-SUFFIX,ixigua.com,DIRECT",
+]
+
 AI_DOMAINS = ["+.openai.com","+.chatgpt.com","+.oaistatic.com","+.oaiusercontent.com","+.sora.com",
               "+.chat.com","+.openai.org","+.anthropic.com","+.claude.ai","+.claudeusercontent.com",
               "+.clau.de","+.statsig.com","+.statsigapi.net","+.featuregates.org","+.featureassets.org",
@@ -92,7 +106,8 @@ def main():
                 g["proxies"].insert(0, m)
 
     rules = d.setdefault("rules", [])
-    d["rules"] = AI_RULES + [r for r in rules if r not in AI_RULES]
+    all_rules = AI_RULES + DIRECT_RULES
+    d["rules"] = all_rules + [r for r in rules if r not in all_rules]
 
     dns = d.setdefault("dns", {})
     dns["enable"] = True
