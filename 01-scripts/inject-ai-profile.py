@@ -31,6 +31,8 @@ AI_RULES = [
 ]
 
 DIRECT_RULES = [
+ "DOMAIN,novel.snssdk.com,PROXY",
+ "DOMAIN-SUFFIX,235698.xyz,PROXY",
  "PROCESS-NAME,短剧播放器.exe,DIRECT",
  "PROCESS-PATH-REGEX,(?i)guo-v\\d.*\\\\短剧播放器\\.exe$,DIRECT",
  "DOMAIN-SUFFIX,snssdk.com,DIRECT",
@@ -123,6 +125,27 @@ def main():
     dns["nameserver-policy"] = pol
 
     yaml.safe_dump(d, io.open(prof, "w", encoding="utf-8"), allow_unicode=True, sort_keys=False)
+
+    # 同步把覆盖规则写进该订阅绑定的 rules 增强模板（否则会被模板里的 hongguo 规则抢先）
+    try:
+        profiles_yaml = os.path.join(os.path.dirname(os.path.dirname(prof)), "profiles.yaml")
+        if os.path.exists(profiles_yaml):
+            uid = os.path.splitext(os.path.basename(prof))[0]
+            pcfg = yaml.safe_load(io.open(profiles_yaml, encoding="utf-8")) or {}
+            item = next((it for it in pcfg.get("items", []) if it.get("uid") == uid), None)
+            rules_uid = ((item or {}).get("option") or {}).get("rules")
+            if rules_uid:
+                rf = os.path.join(os.path.dirname(prof), rules_uid + ".yaml")
+                if os.path.exists(rf):
+                    rd = yaml.safe_load(io.open(rf, encoding="utf-8")) or {}
+                    pre = rd.get("prepend") or []
+                    overrides = ["DOMAIN,novel.snssdk.com,PROXY", "DOMAIN-SUFFIX,235698.xyz,PROXY"]
+                    pre = overrides + [x for x in pre if x not in overrides]
+                    rd["prepend"] = pre
+                    yaml.safe_dump(rd, io.open(rf, "w", encoding="utf-8"), allow_unicode=True, sort_keys=False)
+    except Exception as e:
+        pass
+
     print(json.dumps({"ok": True, "profile": prof, "group": group, "members": members}, ensure_ascii=False))
 
 if __name__ == "__main__":
