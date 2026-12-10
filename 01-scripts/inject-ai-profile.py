@@ -113,10 +113,7 @@ def main():
     if g is None:
         groups.insert(0, {"name": group, "type": "select", "proxies": members})
     else:
-        g.setdefault("proxies", [])
-        for m in members:
-            if m not in g["proxies"]:
-                g["proxies"].insert(0, m)
+        g["proxies"] = list(members)
 
     rules = d.setdefault("rules", [])
     all_rules = AI_RULES + DIRECT_RULES

@@ -14,7 +14,7 @@
 
 param(
     [int]$FastSec        = 1,     # 廉价检查间隔（秒）
-    [int]$DeepEverySec   = 15,    # 深度校验间隔（秒）
+    [int]$DeepEverySec   = 2,    # 深度校验间隔（秒）
     [int]$TunEverySec    = 5,     # TUN 检查间隔（秒）
     [int]$FailThreshold  = 2,     # 连续失败几次触发封锁
     [int]$OkThreshold    = 4,     # 连续成功几次解除封锁
@@ -115,7 +115,7 @@ function Test-Tun {
 
 function Test-Deep {
     try {
-        $r = Invoke-WebRequest 'https://claude.ai/cdn-cgi/trace' -Proxy ("http://127.0.0.1:{0}" -f $proxyPort) -TimeoutSec 8 -UseBasicParsing
+        $r = Invoke-WebRequest 'https://claude.ai/cdn-cgi/trace' -Proxy ("http://127.0.0.1:{0}" -f $proxyPort) -TimeoutSec 2 -UseBasicParsing
         $ip = ''; $loc = ''
         foreach ($l in ($r.Content -split "`n")) {
             if ($l -like 'ip=*')  { $ip  = $l.Substring(3).Trim() }
@@ -202,6 +202,8 @@ Write-Log ('guard v5 started: fast={0}s deep={1}s tun={2}s fail={3} ok={4} expec
 $fail = 0; $ok = 0; $tick = 0
 $lastDeepOk = (Get-Date)
 $deepFail = 0
+$deepBad = $false
+$deepWhy = ''
 
 while ($true) {
     $tick++
@@ -233,21 +235,28 @@ while ($true) {
     }
 
     # ---- 4) 深度校验（每 DeepEverySec 秒）----
+    # 失败状态要一直保持到下一次成功，不能只持续一个 tick，否则 1 秒循环会把计数冲掉
     if (-not $problem -and ($tick % [Math]::Max(1, $DeepEverySec)) -eq 0) {
         $d = Test-Deep
-        if ($d.ok) { $deepFail = 0; $lastDeepOk = Get-Date }
-        else {
+        if ($d.ok) {
+            if ($deepBad) { Write-Log 'deep check recovered' }
+            $deepFail = 0; $deepBad = $false; $deepWhy = ''; $lastDeepOk = Get-Date
+        } else {
             $deepFail++
-            if ($deepFail -ge $FailThreshold) { $problem = $d.why } else { Write-Log ("deep check failed ({0}/{1}): {2}" -f $deepFail, $FailThreshold, $d.why) }
+            $deepBad = $true; $deepWhy = $d.why
+            Write-Log ("deep check failed ({0}/{1}): {2}" -f $deepFail, $FailThreshold, $d.why)
         }
     }
+    if (-not $problem -and $deepBad) { $problem = 'deep: ' + $deepWhy }
 
     if ($problem) {
         $fail++; $ok = 0
         if ($fail -le 3) { Write-Log ("FAIL {0}/{1}: {2}" -f $fail, $FailThreshold, $problem) }
         if ($fail -ge $FailThreshold) {
-            Block-Claude $problem
-            $fail = 0; $deepFail = 0
+            $cur = ''
+            if (Test-Path $statePath) { $cur = (Get-Content $statePath -Raw).Trim() }
+            if ($cur -ne 'blocked') { Block-Claude $problem }
+            $fail = 0
             # 封锁后稍等，避免 1 秒循环里连刷日志
             Start-Sleep -Seconds 3
         }
