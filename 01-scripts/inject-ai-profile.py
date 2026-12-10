@@ -16,18 +16,32 @@ BUILTIN = {
 
 AI_RULES = [
  "PROCESS-NAME,claude.exe,AI-UK",
- r"PROCESS-PATH-REGEX,(?i)\\AnthropicClaude\\claude\.exe$,AI-UK",
- "DOMAIN-SUFFIX,anthropic.com,AI-UK","DOMAIN-SUFFIX,claude.ai,AI-UK","DOMAIN-SUFFIX,claude.com,AI-UK",
- "DOMAIN-SUFFIX,clau.de,AI-UK","DOMAIN-SUFFIX,claudemcpclient.com,AI-UK","DOMAIN-SUFFIX,claudemcpcontent.com,AI-UK",
- "DOMAIN-SUFFIX,claudeusercontent.com,AI-UK","DOMAIN,servd-anthropic-website.b-cdn.net,AI-UK",
- "DOMAIN,anthropic.com.cdn.cloudflare.net,AI-UK","DOMAIN,anthropic.auth0.com,AI-UK","DOMAIN,anthropic-com.ghost.io,AI-UK",
- "DOMAIN-SUFFIX,sentry.io,AI-UK","DOMAIN-SUFFIX,statsigapi.net,AI-UK","DOMAIN,browser-intake-us5-datadoghq.com,AI-UK",
- "DOMAIN-KEYWORD,datadog,AI-UK","DOMAIN-KEYWORD,sift,AI-UK","DOMAIN-SUFFIX,intercom.io,AI-UK","DOMAIN-SUFFIX,intercomcdn.com,AI-UK",
- "DOMAIN,cdn.usefathom.com,AI-UK","IP-CIDR,160.79.104.0/21,AI-UK,no-resolve","IP-ASN,399358,AI-UK,no-resolve",
- "DOMAIN-SUFFIX,statsig.com,AI-UK","DOMAIN-KEYWORD,sentry,AI-UK","DOMAIN-SUFFIX,withpersona.com,AI-UK","DOMAIN-SUFFIX,frompersona.com,AI-UK",
- "DOMAIN-SUFFIX,maps.googleapis.com,AI-UK","DOMAIN-SUFFIX,openai.com,AI-UK","DOMAIN-SUFFIX,chatgpt.com,AI-UK","DOMAIN-SUFFIX,oaistatic.com,AI-UK",
- "DOMAIN-SUFFIX,oaiusercontent.com,AI-UK","DOMAIN-SUFFIX,sora.com,AI-UK","DOMAIN-SUFFIX,chat.com,AI-UK","DOMAIN-SUFFIX,featuregates.org,AI-UK",
- "DOMAIN-SUFFIX,featureassets.org,AI-UK","DOMAIN-SUFFIX,chatgpt.livekit.cloud,AI-UK","IP-CIDR6,2607:6bc0::/32,AI-UK,no-resolve",
+ "PROCESS-PATH-REGEX,(?i)\\\\AnthropicClaude\\\\claude\\.exe$,AI-UK",
+ "DOMAIN-SUFFIX,anthropic.com,AI-UK",
+ "DOMAIN-SUFFIX,claude.ai,AI-UK",
+ "DOMAIN-SUFFIX,claude.com,AI-UK",
+ "DOMAIN-SUFFIX,clau.de,AI-UK",
+ "DOMAIN-SUFFIX,claudemcpclient.com,AI-UK",
+ "DOMAIN-SUFFIX,claudemcpcontent.com,AI-UK",
+ "DOMAIN-SUFFIX,claudeusercontent.com,AI-UK",
+ "DOMAIN,servd-anthropic-website.b-cdn.net,AI-UK",
+ "DOMAIN,anthropic.com.cdn.cloudflare.net,AI-UK",
+ "DOMAIN,anthropic.auth0.com,AI-UK",
+ "DOMAIN,anthropic-com.ghost.io,AI-UK",
+ "DOMAIN-SUFFIX,sentry.io,AI-UK",
+ "DOMAIN-KEYWORD,sentry,AI-UK",
+ "DOMAIN-SUFFIX,statsig.com,AI-UK",
+ "DOMAIN-SUFFIX,statsigapi.net,AI-UK",
+ "DOMAIN,browser-intake-us5-datadoghq.com,AI-UK",
+ "DOMAIN-KEYWORD,datadog,AI-UK",
+ "DOMAIN-KEYWORD,sift,AI-UK",
+ "DOMAIN-SUFFIX,intercom.io,AI-UK",
+ "DOMAIN-SUFFIX,intercomcdn.com,AI-UK",
+ "DOMAIN,cdn.usefathom.com,AI-UK",
+ "DOMAIN-SUFFIX,withpersona.com,AI-UK",
+ "DOMAIN-SUFFIX,frompersona.com,AI-UK",
+ "IP-CIDR,160.79.104.0/21,AI-UK,no-resolve",
+ "IP-CIDR6,2607:6bc0::/32,AI-UK,no-resolve",
 ]
 
 DIRECT_RULES = [
@@ -46,10 +60,7 @@ DIRECT_RULES = [
  "DOMAIN-SUFFIX,ixigua.com,DIRECT",
 ]
 
-AI_DOMAINS = ["+.openai.com","+.chatgpt.com","+.oaistatic.com","+.oaiusercontent.com","+.sora.com",
-              "+.chat.com","+.openai.org","+.anthropic.com","+.claude.ai","+.claudeusercontent.com",
-              "+.clau.de","+.statsig.com","+.statsigapi.net","+.featuregates.org","+.featureassets.org",
-              "+.chatgpt.livekit.cloud"]
+AI_DOMAINS = ["+.anthropic.com","+.claude.ai","+.claudeusercontent.com","+.clau.de","+.statsig.com","+.statsigapi.net"]
 
 def build_node(cfg):
     nodes = []
@@ -109,7 +120,8 @@ def main():
 
     rules = d.setdefault("rules", [])
     all_rules = AI_RULES + DIRECT_RULES
-    d["rules"] = all_rules + [r for r in rules if r not in all_rules]
+    keep = [r for r in rules if r not in all_rules and not r.endswith("," + group)]
+    d["rules"] = all_rules + keep
 
     dns = d.setdefault("dns", {})
     dns["enable"] = True
@@ -118,7 +130,11 @@ def main():
     dns["nameserver"] = ["https://1.1.1.1/dns-query#" + group]
     dns["default-nameserver"] = ["223.5.5.5", "119.29.29.29"]
     dns["proxy-server-nameserver"] = ["223.5.5.5", "119.29.29.29"]
-    pol = dns.get("nameserver-policy") or {}
+    old_pol = dns.get("nameserver-policy") or {}
+    pol = {}
+    for k, v in old_pol.items():
+        if k == "geosite:cn" or k in AI_DOMAINS:
+            pol[k] = v
     for dom in AI_DOMAINS:
         pol[dom] = ["https://1.1.1.1/dns-query#" + group]
     pol["geosite:cn"] = ["system"]
