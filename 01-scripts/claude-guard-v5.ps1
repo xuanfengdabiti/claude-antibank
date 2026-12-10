@@ -14,10 +14,10 @@
 
 param(
     [int]$FastSec        = 1,     # 廉价检查间隔（秒）
-    [int]$DeepEverySec   = 2,    # 深度校验间隔（秒）
+    [int]$DeepEverySec   = 1,    # 深度校验间隔（秒）
     [int]$TunEverySec    = 5,     # TUN 检查间隔（秒）
-    [int]$FailThreshold  = 2,     # 连续失败几次触发封锁
-    [int]$OkThreshold    = 4,     # 连续成功几次解除封锁
+    [int]$FailThreshold  = 1,     # 连续失败几次触发封锁
+    [int]$OkThreshold    = 2,     # 连续成功几次解除封锁
     [string]$ExpectCountry = 'GB',
     [switch]$NoAutoFixMode,       # 不自动把 Clash 改回 rule
     [switch]$DryRun
@@ -251,14 +251,15 @@ while ($true) {
 
     if ($problem) {
         $fail++; $ok = 0
-        if ($fail -le 3) { Write-Log ("FAIL {0}/{1}: {2}" -f $fail, $FailThreshold, $problem) }
         if ($fail -ge $FailThreshold) {
             $cur = ''
             if (Test-Path $statePath) { $cur = (Get-Content $statePath -Raw).Trim() }
-            if ($cur -ne 'blocked') { Block-Claude $problem }
+            if ($cur -ne 'blocked') {
+                Write-Log ("DOWN: {0}" -f $problem)
+                Block-Claude $problem
+            }
             $fail = 0
-            # 封锁后稍等，避免 1 秒循环里连刷日志
-            Start-Sleep -Seconds 3
+            Start-Sleep -Seconds 2
         }
     } else {
         $fail = 0
