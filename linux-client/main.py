@@ -94,6 +94,7 @@ def options_from_args(args: argparse.Namespace) -> dict[str, bool]:
     return {
         "system": not getattr(args, "no_system", False),
         "ipv6": bool(getattr(args, "ipv6", False)),
+        "proxyenv": bool(getattr(args, "proxy_env", False)),
         "fonts": not getattr(args, "no_fonts", False),
         "fontconfig": bool(getattr(args, "hide_fonts", False)),
         "chrome": not getattr(args, "no_chrome", False),
@@ -405,6 +406,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-chrome", action="store_true", help="不写 Chrome/Chromium/Edge 策略")
         p.add_argument("--no-firefox", action="store_true", help="不写 Firefox user.js")
         p.add_argument("--ipv6", action="store_true", help="同时系统层禁用 IPv6（可选）")
+        p.add_argument("--proxy-env", action="store_true", help="写入 ~/.config/environment.d 代理环境变量，供 Claude Code / 第三方客户端使用（不用 TUN 时有用）")
         add_json(p)
         add_verbose(p)
 

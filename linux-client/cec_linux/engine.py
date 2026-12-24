@@ -11,6 +11,7 @@ from cec_linux import chrome as chrome_mod
 from cec_linux import firefox as firefox_mod
 from cec_linux import fonts as fonts_mod
 from cec_linux import ipv6 as ipv6_mod
+from cec_linux import proxyenv as proxyenv_mod
 from cec_linux import system_identity as sysid
 from cec_linux.clash import ClashClient, preflight as clash_preflight
 from cec_linux.config import ClientConfig, state_root
@@ -54,6 +55,7 @@ class Engine:
         opts: dict[str, bool] = {
             "system": True,
             "ipv6": False,
+            "proxyenv": False,
             "fonts": True,
             "fontconfig": False,
             "chrome": True,
@@ -90,6 +92,13 @@ class Engine:
                 "ipv6",
                 "系统层禁用 IPv6（/etc/sysctl.d/99-claude-ipv6.conf + sysctl）",
                 not ipv6_mod.ipv6_matches(),
+            ))
+        if opts["proxyenv"]:
+            items.append(PlanItem(
+                "proxyenv",
+                f"写入用户级代理环境变量（~/.config/environment.d/{proxyenv_mod.FILE_NAME}，"
+                f"HTTP(S)_PROXY/ALL_PROXY=http://127.0.0.1:{self.config.proxy_port}）供 Claude Code / 第三方客户端使用",
+                not proxyenv_mod.proxyenv_matches(self.home, self.config.proxy_port),
             ))
         if opts["fonts"]:
             items.append(PlanItem(
@@ -215,6 +224,12 @@ class Engine:
                 self._save_state(directory, state)
                 ipv6_mod.apply_ipv6()
 
+            if changed.get("proxyenv"):
+                log.info("apply operation: proxyenv")
+                backup = proxyenv_mod.apply_proxyenv(self.home, self.config.proxy_port)
+                state["completed"].append({"operation": "proxyenv", "data": backup})
+                self._save_state(directory, state)
+
             if changed.get("fonts"):
                 log.info("apply operation: fonts")
                 manifest = fonts_mod.FontManager(self.home).install_all()
@@ -272,6 +287,8 @@ class Engine:
             failures.append("时区或系统语言校验失败")
         if changed.get("ipv6") and not ipv6_mod.ipv6_matches():
             failures.append("IPv6 校验失败")
+        if changed.get("proxyenv") and not proxyenv_mod.proxyenv_matches(self.home, self.config.proxy_port):
+            failures.append("代理环境变量校验失败")
         if changed.get("fonts") and not fonts_mod.FontManager(self.home).matches():
             failures.append("字体文件校验失败")
         if changed.get("fontconfig") and not fonts_mod.fontconfig_matches(self.home):
@@ -299,6 +316,8 @@ class Engine:
                     fonts_mod.FontManager(self.home).rollback(data)
                 elif operation == "ipv6":
                     ipv6_mod.restore_ipv6(data)
+                elif operation == "proxyenv":
+                    proxyenv_mod.restore_proxyenv(data)
                 elif operation == "system":
                     sysid.restore_system(data, self.home)
             except Exception as exc:

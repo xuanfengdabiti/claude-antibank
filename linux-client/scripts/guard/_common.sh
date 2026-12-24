@@ -37,16 +37,38 @@ guard_require_cfg() {
   fi
 }
 
-# 匹配 Claude 相关进程 PID（桌面端 / Claude Code CLI 均可）：
+# 展开进程树：参数为空格分隔的根 PID，输出根 + 所有后代 PID
+guard_descendants() {
+  local roots="$1"
+  ps -eo pid=,ppid= 2>/dev/null | awk -v roots="$roots" '
+    BEGIN { n = split(roots, arr, " "); for (i = 1; i <= n; i++) if (arr[i] != "") keep[arr[i]] = 1 }
+    { parent[$1] = $2; pids[++m] = $1 }
+    END {
+      changed = 1
+      while (changed) {
+        changed = 0
+        for (i = 1; i <= m; i++) {
+          p = pids[i]
+          if (!(p in keep) && (parent[p] in keep)) { keep[p] = 1; changed = 1 }
+        }
+      }
+      for (p in keep) print p
+    }'
+}
+
+# 匹配被守护的进程 PID（Claude 桌面端 / Claude Code CLI / 第三方客户端及其进程树）：
 #   1) claudeProcs：精确进程名（默认 claude；原生二进制 CLI 与桌面端都叫 claude）
 #   2) claudeCmdPatterns：命令行片段，仅对 node/nodejs/claude/bun 进程生效
 #      （npm 版 Claude Code 是 `node .../@anthropic-ai/claude-code/cli.js`，进程名是 node）
+#   3) clientProcs：第三方客户端根进程名（默认 agentero），连同其全部后代进程一起匹配
+#      （Agentero 是 Tauri 应用：WebKit 子进程与 ACP 派生的 claude/codex/opencode 都挂在它下面）
 guard_claude_pids() {
-  local procs patterns name pat pid comm cmd pids=""
-  procs="$(guard_cfg claudeProcs claude)"
+  local procs patterns clients name pat pid comm cmd pids="" roots="" claude_procs client_procs
+  claude_procs="$(guard_cfg claudeProcs claude)"
+  client_procs="$(guard_cfg clientProcs 'agentero,Agentero')"
   patterns="$(guard_cfg claudeCmdPatterns '@anthropic-ai/claude-code,claude-code/cli.js')"
   local IFS=','
-  for name in $procs; do
+  for name in $claude_procs $client_procs; do
     name="$(printf '%s' "$name" | tr -d '[:space:]')"
     [ -z "$name" ] && continue
     for pid in $(pgrep -x "$name" 2>/dev/null); do pids="$pids $pid"; done
@@ -61,7 +83,15 @@ guard_claude_pids() {
       esac
     done
   done
+  for name in $client_procs; do
+    name="$(printf '%s' "$name" | tr -d '[:space:]')"
+    [ -z "$name" ] && continue
+    for pid in $(pgrep -x "$name" 2>/dev/null); do roots="$roots $pid"; done
+  done
   unset IFS
+  if [ -n "$roots" ]; then
+    for pid in $(guard_descendants "$roots"); do pids="$pids $pid"; done
+  fi
   for pid in $(printf '%s\n' $pids | sort -un); do
     [ -z "$pid" ] && continue
     [ "$pid" = "$$" ] && continue

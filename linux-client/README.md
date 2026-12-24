@@ -97,6 +97,7 @@ sudo bash scripts/install.sh            # 装到 /opt/claude-env-client + /usr/l
 | `--no-chrome` | 关 | 不写 Chrome/Chromium/Edge 策略 |
 | `--no-firefox` | 关 | 不写 Firefox `user.js` |
 | `--ipv6` | 关 | 同时系统层禁用 IPv6 |
+| `--proxy-env` | 关 | 写入 `~/.config/environment.d/95-claude-env-proxy.conf`（`HTTP_PROXY/HTTPS_PROXY/ALL_PROXY=http://127.0.0.1:<proxyPort>`，`NO_PROXY=127.0.0.1,localhost,::1`），让 **Claude Code / 第三方客户端（如 Agentero）** 在不用 TUN 时也走 Clash 混合端口 |
 | `--skip-license` | 关 | 仅本次跳过授权检查（`requireLicense=true` 时有用） |
 | `--no-sudo` | 关 | 非 root 时直接报错，不自动 sudo |
 
@@ -117,6 +118,7 @@ sudo cec rollback             # 需要时回滚最近一次
 |---|---|---|
 | `system` | 时区：`timedatectl set-timezone <tz>`（无 systemd 时写 `/etc/timezone` + `/etc/localtime` 软链）；语言：`/etc/locale.conf` 的 `LANG=xx_XX.UTF-8` + `~/.config/environment.d/90-claude-env-client.conf` | 恢复原时区（或删除新建文件/软链）、原 locale.conf 与 env.d |
 | `ipv6`（可选） | 写 `/etc/sysctl.d/99-claude-ipv6.conf`（all/default/lo=1）并 `sysctl --system` | 恢复原 conf 文件或删除，恢复原 `/proc/sys/...` 值 |
+| `proxyenv`（可选，`--proxy-env`） | `~/.config/environment.d/95-claude-env-proxy.conf`：`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY=http://127.0.0.1:<proxyPort>`、`NO_PROXY=127.0.0.1,localhost,::1` | 恢复原文件或删除 |
 | `fonts` | 扫描 `/usr/share/fonts` 的 Noto CJK / Source Han / WenQuanYi / DroidSansFallback，用 fontTools 改 name 表为 `CEC Sans` / `CEC Serif` / `CEC Hei`，克隆到 `~/.local/share/fonts/ClaudeEnvClient/cec_*`，`fc-cache -f` | 删除本次新建的克隆文件（只允许删该目录内），重新 `fc-cache -f` |
 | `fontconfig`（`--hide-fonts`） | `~/.config/fontconfig/conf.d/60-claude-env-client.conf`：`rejectfont` 原字体路径 + `alias` 原家族名 → 克隆家族名 | 恢复原文件或删除 |
 | `chrome` | 对已安装的 Chrome/Chromium/Edge（存在 `/etc/opt/chrome`、`/etc/chromium`、`/etc/opt/edge`）写 `/etc/.../policies/managed/claude-env-client.json`：`AcceptLanguages`、`DnsOverHttpsMode=off`、`BuiltInDnsClientEnabled=false`、`WebRtcIPHandlingPolicy=disable_non_proxied_udp`、`DefaultGeolocationSetting=2`；`chromeExtensionId` 有效时追加 `ExtensionInstallForcelist` | 恢复原文件或删除 |
@@ -158,17 +160,46 @@ cec deactivate
 
 ## 守护脚本（`scripts/guard/`，可选）
 
-对应指导文档附录 A 的 Linux 实现，与 CLI 独立，按需安装：
+对应指导文档附录 A 的 Linux 实现，与 CLI 独立，按需安装。**守护覆盖 Claude 桌面端、Claude Code CLI，以及第三方客户端（如 [Agentero](https://github.com/poco-ai/Agentero)）**；网络断开/代理异常时 **fail-closed（断网即不可用）**。
 
-- `guard.sh`：轮询守护（2s 廉价检查；无 Claude 且未封禁时跳过；控制器不可达/mode≠rule/端口/TUN/trace 国别异常 → 先杀 Claude 进程再 `nft` 封锁 → `logs/claude-guard.state=blocked`；连续 `okThreshold` 次健康 → 解封）。`CLAUDE_GUARD_DRY=1` 只记录不动作。
-- **Claude 进程覆盖范围（桌面端 + Claude Code CLI）**：由两个配置共同决定：
-  - `claudeProcs`（默认 `claude`）：精确进程名，匹配原生 `claude` 二进制 / 桌面端；
-  - `claudeCmdPatterns`（默认 `@anthropic-ai/claude-code,claude-code/cli.js`）：命令行片段，只对 `node/nodejs/claude/claude-code/bun` 进程生效 —— 用来抓 **npm 版 Claude Code**（实际进程是 `node .../claude-code/cli.js`，进程名是 `node`）。
-  - 杀进程按 PID（`kill -9 <pid>`），不会误杀其他 node 进程；`cec diagnose` 的「进程 / 守护匹配」一节会列出当前会被匹配到的进程和所有含 claude 字样的进程，方便按实测调整。
+### 覆盖哪些程序
+
+| 目标 | 匹配方式（`guardian.config.json`） | 说明 |
+|---|---|---|
+| Claude 桌面端 / 原生二进制 Claude Code | `claudeProcs`（默认 `claude`） | 精确进程名（`pgrep -x`） |
+| npm 版 Claude Code | `claudeCmdPatterns`（默认 `@anthropic-ai/claude-code,claude-code/cli.js`） | 命令行片段，仅对 `node/nodejs/claude/claude-code/bun` 进程生效（npm 版是 `node .../claude-code/cli.js`，进程名是 `node`） |
+| 第三方客户端（Agentero 等） | `clientProcs`（默认 `agentero,Agentero`） | 匹配根进程 **及其整棵进程树**：Tauri 的 WebKit 子进程、以及通过 ACP spawn 的 `claude`/`codex`/`opencode` 子进程都会被一起识别/杀掉 |
+| 其它 AI CLI（可选） | 自行加到 `claudeProcs` / `clientProcs` / `claudeCmdPatterns` | `cec diagnose` 的「进程 / 守护匹配」会列出所有含 `claude/agentero/anthropic/codex/opencode` 字样的进程及会被匹配到的进程（`via` 标明规则），按实测补配置 |
+
+- 杀进程按匹配到的 PID `kill -9`（含进程树），不会误杀其他 node 进程；日志记录 `KILLED claude pids: ...`。
+- 第三方客户端（Agentero）通过 ACP（stdio）拉起 Claude Code/Codex/OpenCode，**出网主力是被 spawn 的 agent 子进程**；进程树匹配 + Claude Code 规则双保险。
+- 客户端层：`cec apply --proxy-env` 会写用户级 `HTTP(S)_PROXY`（不用 TUN 时让 CLI/第三方客户端也走 Clash）；用 TUN 时由 Clash 接管。
+
+### 断网 / 代理异常 = 立即不可用（fail-closed）
+
+`guard.sh` 每 `pollSec`（默认 2s）检查；以下任一情况都算异常，连续 `failThreshold`（默认 2，约 4–6s）次后**杀进程 + `nft` 封锁**（`logs/claude-guard.state=blocked`）：
+
+| 检查 | 异常判定 |
+|---|---|
+| 控制器 | 不可达 / 超时 |
+| 模式 | `mode != rule`（会先尝试自动改回 rule，仍失败则算异常） |
+| 代理端口 | `127.0.0.1:<proxyPort>` 关闭 |
+| TUN | 未启用（`requireTun=true` 时） |
+| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace` 失败/超时/无 `loc`（**`strictNetwork=true` 时算失败**；这是「断网就不能用」的关键）或 `loc != expectCountry`（立即封锁，不等阈值） |
+
+- 封锁时 `nft` 规则：只放行回环（与 `exitEndpointIp:exitEndpointPort` 若配置），其余出站 `drop` —— 即使客户端试图直连也会被内核挡住。
+- 恢复：连续 `okThreshold`（默认 2）次检查全部健康后自动解封（`unblock`）。
+- 无 Claude/Claude Code/第三方客户端运行且未处于封锁态时跳过检查（空闲不空转）；一旦它们启动，2s 内完成首轮检查。
+- 开关：`strictNetwork`（默认 `true`；设 `false` 则 trace 超时只记录不封锁，恢复旧行为）、`requireTun`（默认 `true`）、`failThreshold`、`okThreshold`、`pollSec`、`traceTimeoutSec`。
+- 调试：`CLAUDE_GUARD_DRY=1 bash scripts/guard/guard.sh` 只写日志不杀不封。
+
+### 文件
+
+- `guard.sh`：轮询守护（状态机 `open → blocked → open`，见上表）。
 - `block.sh`：事件守护/外部调用的封锁动作（先杀后封 + 写 state，使用同一套进程匹配）。
 - `watchdog.sh`：心跳超时（guard 45s / ws-watch 30s）→ `systemctl restart`。
 - `systemd/`：`claude-guard.service`、`claude-guard-watchdog.service/.timer` 模板（`@INSTALL_DIR@` 由安装脚本替换）。
-- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/exitEndpointIp/exitEndpointPort/pollSec/okThreshold`。
+- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/failThreshold/okThreshold/traceTimeoutSec/exitEndpointIp/exitEndpointPort/pollSec`。
 
 ```bash
 cp scripts/guard/guardian.config.example.json /opt/claude-env-client/guardian.config.json

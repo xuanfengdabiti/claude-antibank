@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cec_linux import chrome, engine as engine_mod, firefox, fonts, ipv6, licensing, regions, system_identity  # noqa: E402
+from cec_linux import chrome, engine as engine_mod, firefox, fonts, ipv6, licensing, proxyenv, regions, system_identity  # noqa: E402
 from cec_linux.config import ClientConfig  # noqa: E402
 from cec_linux.engine import Engine  # noqa: E402
 
@@ -105,6 +105,19 @@ class Ipv6Tests(LinuxCliTestCase):
         ipv6.restore_ipv6(before)
         self.assertFalse(ipv6.ipv6_matches())
         self.assertFalse(ipv6.conf_path().exists())
+
+
+class ProxyEnvTests(LinuxCliTestCase):
+    def test_apply_and_restore(self) -> None:
+        self.assertFalse(proxyenv.proxyenv_matches(self.home, 7897))
+        backup = proxyenv.apply_proxyenv(self.home, 7897)
+        self.assertTrue(proxyenv.proxyenv_matches(self.home, 7897))
+        text = proxyenv.conf_path(self.home).read_text(encoding="utf-8")
+        self.assertIn("HTTPS_PROXY=http://127.0.0.1:7897", text)
+        self.assertIn("NO_PROXY=127.0.0.1,localhost,::1", text)
+        proxyenv.restore_proxyenv(backup)
+        self.assertFalse(proxyenv.proxyenv_matches(self.home, 7897))
+        self.assertFalse(proxyenv.conf_path(self.home).exists())
 
 
 class ChromeTests(LinuxCliTestCase):

@@ -112,13 +112,17 @@ def _split_list(value: Any, default: list[str]) -> list[str]:
 
 
 def process_scan(guard_cfg: dict[str, Any]) -> dict[str, Any]:
-    """Which processes would the guard treat as Claude (desktop / Claude Code CLI)?"""
+    """Which processes would the guard treat as Claude / Claude Code / third-party clients?"""
     procs = _split_list(guard_cfg.get("claudeProcs") or guard_cfg.get("claudeProc"), ["claude"])
     patterns = _split_list(guard_cfg.get("claudeCmdPatterns"), ["@anthropic-ai/claude-code", "claude-code/cli.js"])
+    clients = _split_list(guard_cfg.get("clientProcs"), ["agentero", "Agentero"])
     result: dict[str, Any] = {
         "guardConfigPath": guard_cfg.get("path") or "",
         "configuredProcs": procs,
         "configuredPatterns": patterns,
+        "configuredClients": clients,
+        "strictNetwork": guard_cfg.get("strictNetwork", True),
+        "failThreshold": guard_cfg.get("failThreshold", 2),
         "scanAvailable": bool(which("ps")),
         "detected": [],
         "claudeLike": [],
@@ -126,23 +130,45 @@ def process_scan(guard_cfg: dict[str, Any]) -> dict[str, Any]:
     if not result["scanAvailable"]:
         return result
     try:
-        output = run(["ps", "-eo", "pid=,comm=,args="], timeout=5).stdout
+        output = run(["ps", "-eo", "pid=,ppid=,comm=,args="], timeout=5).stdout
     except Exception as exc:  # noqa: BLE001
         result["scanError"] = str(exc)
         return result
-    node_like = {"node", "nodejs", "claude", "claude-code", "bun"}
+    rows: dict[str, dict[str, str]] = {}
+    children: dict[str, list[str]] = {}
     for line in output.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 2:
+        parts = line.strip().split(None, 3)
+        if len(parts) < 3:
             continue
-        pid, comm = parts[0], parts[1]
-        args = parts[2] if len(parts) > 2 else ""
-        entry = {"pid": pid, "comm": comm, "args": args[:220]}
-        if "claude" in comm.lower() or "claude" in args.lower():
-            if len(result["claudeLike"]) < 20:
+        pid, ppid, comm = parts[0], parts[1], parts[2]
+        args = parts[3] if len(parts) > 3 else ""
+        rows[pid] = {"pid": pid, "ppid": ppid, "comm": comm, "args": args[:220]}
+        children.setdefault(ppid, []).append(pid)
+    # expand third-party client roots (e.g. agentero) to whole process tree
+    tree: set[str] = set()
+    stack = [pid for pid, row in rows.items() if row["comm"] in clients]
+    while stack:
+        pid = stack.pop()
+        if pid in tree:
+            continue
+        tree.add(pid)
+        stack.extend(children.get(pid, []))
+    node_like = {"node", "nodejs", "claude", "claude-code", "bun"}
+    keywords = ("claude", "agentero", "anthropic", "codex", "opencode")
+    for pid, row in rows.items():
+        comm, args = row["comm"], row["args"]
+        low_comm, low_args = comm.lower(), args.lower()
+        entry = {"pid": pid, "comm": comm, "args": args, "via": ""}
+        if any(word in low_comm or word in low_args for word in keywords):
+            if len(result["claudeLike"]) < 25:
                 result["claudeLike"].append(entry)
-        matched = comm in procs or (comm in node_like and any(pattern in args for pattern in patterns))
-        if matched:
+        if comm in procs:
+            entry["via"] = "claudeProcs"
+        elif comm in node_like and any(pattern in args for pattern in patterns):
+            entry["via"] = "claudeCmdPatterns"
+        elif pid in tree:
+            entry["via"] = "clientProcs-tree"
+        if entry["via"]:
             result["detected"].append(entry)
     return result
 
@@ -340,24 +366,27 @@ def format_report(report: dict[str, Any]) -> str:
         add(f"  [{'PASS' if item['hasBlock'] else 'WARN'}] Firefox {item['profile']} user.js 区块: {item['hasBlock']}")
 
     add("")
-    add("-- 进程 / 守护匹配（Claude 桌面端 + Claude Code）--")
+    add("-- 进程 / 守护匹配（Claude 桌面端 + Claude Code + 第三方客户端）--")
     proc = report.get("processes") or {}
     add(f"  guard 配置: {proc.get('guardConfigPath') or '(未找到 guardian.config.json，使用默认值)'}")
     add(f"  精确进程名 claudeProcs: {', '.join(proc.get('configuredProcs') or []) or '-'}")
     add(f"  命令行匹配 claudeCmdPatterns: {', '.join(proc.get('configuredPatterns') or []) or '-'}")
+    add(f"  第三方客户端 clientProcs（含整棵进程树）: {', '.join(proc.get('configuredClients') or []) or '-'}")
+    add(f"  严格网络模式 strictNetwork={proc.get('strictNetwork')} failThreshold={proc.get('failThreshold')}（断网/代理不可用/出口探测失败同样封锁）")
     if not proc.get("scanAvailable"):
         add("  [WARN] 未找到 ps，无法列出进程（仅 Linux 环境支持）")
     else:
         detected = proc.get("detected") or []
-        add(f"  [{'PASS' if detected else 'WARN'}] 守护会匹配到的 Claude 进程: {len(detected)} 个")
+        add(f"  [{'PASS' if detected else 'WARN'}] 守护会匹配到的进程: {len(detected)} 个")
         for item in detected:
-            add(f"        pid={item['pid']} comm={item['comm']} args={item['args']}")
+            add(f"        pid={item['pid']} comm={item['comm']} via={item.get('via')} args={item['args']}")
         claude_like = proc.get("claudeLike") or []
         if claude_like:
-            add(f"  含 claude 字样的进程（参考，不一定被守护匹配）: {len(claude_like)} 个")
+            add(f"  含 claude/agentero/anthropic/codex/opencode 字样的进程（参考，不一定被匹配）: {len(claude_like)} 个")
             for item in claude_like:
                 add(f"        pid={item['pid']} comm={item['comm']} args={item['args']}")
-        add("  提示: Claude Code 若为 npm 版，进程是 node 跑 claude-code/cli.js；若上面的 args 没被匹配到，把它加进 guardian.config.json 的 claudeCmdPatterns")
+        add("  提示: npm 版 Claude Code 是 node 跑 claude-code/cli.js；第三方客户端（如 agentero）默认按进程名+整棵进程树匹配；")
+        add("        若实际进程不在上面 detected 里，把它的进程名加到 claudeProcs/clientProcs，或把命令行片段加到 claudeCmdPatterns")
 
     add("")
     add("-- 授权 --")

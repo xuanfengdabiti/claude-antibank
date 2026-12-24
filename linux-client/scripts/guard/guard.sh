@@ -19,6 +19,10 @@ EXIT_IP="$(guard_cfg exitEndpointIp "")"
 EXIT_PORT="$(guard_cfg exitEndpointPort "")"
 POLL_SEC="$(guard_cfg pollSec 2)"
 OK_THRESHOLD="$(guard_cfg okThreshold 2)"
+FAIL_THRESHOLD="$(guard_cfg failThreshold 2)"
+STRICT_NETWORK="$(guard_cfg strictNetwork true)"
+REQUIRE_TUN="$(guard_cfg requireTun true)"
+TRACE_TIMEOUT="$(guard_cfg traceTimeoutSec 3)"
 DRY="${CLAUDE_GUARD_DRY:-0}"
 
 LOG_DIR="$GUARD_ROOT/logs"; RUN_DIR="$GUARD_ROOT/run"
@@ -49,7 +53,7 @@ tun_ok() {
     ip link show 2>/dev/null | grep -qE 'tun|Meta|utun'
   fi
 }
-trace_loc() { curl -fsS --max-time 3 -x "http://127.0.0.1:$PROXY_PORT" https://claude.ai/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p' | tr -d '\r'; }
+trace_loc() { curl -fsS --max-time "$TRACE_TIMEOUT" -x "http://127.0.0.1:$PROXY_PORT" https://claude.ai/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p' | tr -d '\r'; }
 
 nft_ruleset() {
   echo "table inet claude_guard {"
@@ -78,7 +82,7 @@ unblock() {
 }
 
 fail=0; ok=0
-log "guard started group=$GROUP country=$COUNTRY port=$PROXY_PORT procs=$CLAUDE_PROC cmdPatterns=$CLAUDE_CMD_PATTERNS exit=${EXIT_IP:-?}:${EXIT_PORT:-?} dry=$DRY"
+log "guard started group=$GROUP country=$COUNTRY port=$PROXY_PORT procs=$CLAUDE_PROC clients=$(guard_cfg clientProcs 'agentero,Agentero') cmdPatterns=$CLAUDE_CMD_PATTERNS strictNetwork=$STRICT_NETWORK requireTun=$REQUIRE_TUN failThreshold=$FAIL_THRESHOLD exit=${EXIT_IP:-?}:${EXIT_PORT:-?} dry=$DRY"
 while :; do
   date '+%Y-%m-%dT%H:%M:%S%z' > "$HB"
   running=0; claude_running && running=1
@@ -87,21 +91,29 @@ while :; do
   if [ "$running" -eq 0 ] && [ "$state_now" != "blocked" ]; then
     sleep "$POLL_SEC"; continue
   fi
-  problem=""
+  problem=""; hard=0
   mode="$(mode_now || true)"
   if [ -z "$mode" ]; then problem="controller unreachable"
   elif [ "$mode" != "rule" ]; then fix_mode || true; problem="mode=$mode"; fi
   if [ -z "$problem" ] && ! port_ok; then problem="proxy port $PROXY_PORT closed"; fi
-  if [ -z "$problem" ] && ! tun_ok; then problem="TUN not enabled"; fi
-  # 深度校验：Claude 在运行时必查；封禁态下即使 Claude 没运行也查（用于确认恢复后再解封）
+  if [ -z "$problem" ] && [ "$REQUIRE_TUN" = "true" ] && ! tun_ok; then problem="TUN not enabled"; fi
+  # 深度校验：Claude/第三方客户端在运行时必查；封禁态下即使没运行也查（用于确认恢复后再解封）
   if [ -z "$problem" ] && { [ "$running" -eq 1 ] || [ "$state_now" = "blocked" ]; }; then
     loc="$(trace_loc || true)"
-    if [ -n "$loc" ] && [ "$loc" != "$COUNTRY" ]; then problem="exit $loc != $COUNTRY"; fi
-    # 无结果（超时/网络错误）不判失败：节点掉线由事件守护的 /logs 拨号失败判定
+    if [ "$loc" = "$COUNTRY" ]; then
+      :
+    elif [ -n "$loc" ]; then
+      problem="exit $loc != $COUNTRY"; hard=1
+    elif [ "$STRICT_NETWORK" = "true" ]; then
+      # fail-closed：断网 / 代理不可用 / 出口探测失败时同样阻断，不允许在无代理状态下继续使用
+      problem="trace failed (proxy/exit unreachable)"
+    fi
   fi
   if [ -n "$problem" ]; then
     fail=$((fail + 1)); ok=0
-    if [ "$fail" -ge 1 ] && [ "$state_now" != "blocked" ]; then block "$problem"; fail=0; fi
+    if [ "$state_now" != "blocked" ] && { [ "$hard" -eq 1 ] || [ "$fail" -ge "$FAIL_THRESHOLD" ]; }; then
+      block "$problem"; fail=0
+    fi
   else
     fail=0; ok=$((ok + 1))
     if [ "$ok" -ge "$OK_THRESHOLD" ] && [ "$state_now" = "blocked" ]; then unblock; ok=0; fi
