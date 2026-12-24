@@ -1,0 +1,7 @@
+[Unit]
+Description=Claude guard watchdog (claude-env-client)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash @INSTALL_DIR@/scripts/guard/watchdog.sh
+Environment=CLAUDE_GUARD_ROOT=@INSTALL_DIR@

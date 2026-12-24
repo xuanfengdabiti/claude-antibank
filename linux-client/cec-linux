@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Claude Environment Client (Linux CLI) launcher.
+set -euo pipefail
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+PYTHON="${CLAUDE_ENV_PYTHON:-python3}"
+if ! command -v "$PYTHON" >/dev/null 2>&1; then
+  echo "cec: 未找到 python3，请先安装 Python 3.9+（例如 sudo apt install python3）" >&2
+  exit 1
+fi
+exec "$PYTHON" "$DIR/main.py" "$@"

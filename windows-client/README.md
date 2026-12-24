@@ -1,0 +1,204 @@
+# Claude Environment Client（Windows 客户端 · 初版）
+
+把旧目录 `D:\fangfengclaude` 里手工维护的「防封环境」做成一个带授权、可一键配置、可回滚的 Windows 桌面软件：
+用户先装好 Clash Verge 并选好节点，软件读取 Clash 当前 `Claude` 分组出口国家（GB / US），
+自动完成时区/区域、定位策略、字体副本、Chrome 策略与扩展安装，并在失败时按事务快照回滚。
+
+> 状态：初版（v0.1.0）。已通过 8 项单元/集成测试、真实 Clash 预检、授权激活端到端验证，并成功打出 PyInstaller 目录版可执行程序。
+
+## 目录结构
+
+```
+windows-client/
+├─ main.py                 入口：无参数=GUI；带参数=命令行/提权 worker
+├─ client/
+│  ├─ config.py            client_config.json 读取（内置 + 用户覆盖 + 环境变量）
+│  ├─ clash.py             Clash 控制器发现、只读预检、出口 trace 与链路校验
+│  ├─ regions.py           GB / US（需选时区）地区模板：locale、时区、坐标
+│  ├─ system_settings.py   时区/区域/UI 语言、定位策略、IPv6、还原点（PowerShell）
+│  ├─ registry.py          注册表读写/备份/恢复
+│  ├─ fonts.py             用 fontTools 克隆中文字体并改成英文家族名（CEC Sans 等）
+│  ├─ chrome.py            Chrome 持久策略 + ExtensionInstallForcelist
+│  ├─ engine.py            事务引擎：预检 → 计划 → 还原点 → 应用 → 校验 → 回滚
+│  ├─ licensing.py         激活/刷新/状态/停用；Ed25519 验签 + DPAPI 本地加密
+│  ├─ elevation.py         UAC 提权（ShellExecuteExW runas）并等待 worker 退出
+│  └─ gui.py               tkinter 桌面界面
+├─ server/
+│  ├─ license_core.py      Ed25519 签发/验签、PBKDF2 激活码、SQLite 库
+│  ├─ server.py            授权 HTTP 服务（/v1/activate /refresh /deactivate /health）
+│  └─ manage.py            管理 CLI：init / issue / revoke / list
+├─ chrome-extension/       随客户端打包的扩展源码（manifest v3 + spoof.js）
+├─ tools/pack_extension.py 用 Chrome 打包 CRX、算 Extension ID、生成 update.xml
+├─ tests/                  单元与本地集成测试（regions / license / fonts）
+├─ _venv.ps1               构建虚拟环境定位（默认在 %LOCALAPPDATA%\ClaudeEnvClientBuild\venv）
+├─ build.ps1               安装依赖 + PyInstaller 打包 → dist\ClaudeEnvClient\
+├─ run_dev.ps1             开发模式启动 GUI / 命令行
+├─ run_license_server.ps1  启动本机授权服务（默认 127.0.0.1:18765）
+├─ license_admin.ps1       管理 CLI 包装
+├─ client_config.json      随程序打包的默认配置
+└─ license_public_key.pem  许可证验签公钥（由 license_admin.ps1 init 生成后复制）
+```
+
+## 环境要求
+
+- Windows 10/11 x64，Python 3.12（`py -3.12` 或 `C:\Python312\python.exe`）
+- 已安装并运行 Clash Verge（外部控制器开启，`Claude` 分组存在且当前节点为家宽出口）
+- Google Chrome（扩展自动安装需要，路径自动探测）
+- 首次构建需要联网装依赖：`cryptography`、`fonttools`、`pyinstaller`
+
+> 构建虚拟环境故意放在**项目目录之外**（`%LOCALAPPDATA%\ClaudeEnvClientBuild\venv`）：
+> 本机对旧目录 `D:\fangfengclaude` 下的可执行文件做了限制（`python.exe` 放进去直接退出码 5），
+> 放外面可同时兼容受限机器和普通机器。需要改位置时设置环境变量 `CLAUDE_ENV_VENV`。
+
+## 快速开始
+
+> 生产授权服务器已部署在 `https://new.chenbo.cc:18443`，客户端默认配置已指向它；下面 1)–3) 仅本地联调需要。
+
+```powershell
+cd windows-client
+
+# 1) 初始化授权服务器数据（只做一次）：生成 Ed25519 密钥对 + SQLite 库
+powershell -ExecutionPolicy Bypass -File .\license_admin.ps1 init
+Copy-Item .\server_data\license_public_key.pem .\license_public_key.pem
+
+# 2) 签发一个激活码
+powershell -ExecutionPolicy Bypass -File .\license_admin.ps1 issue --customer demo --days 365 --max-devices 2
+
+# 3) 启动本机授权服务（保持窗口）
+powershell -ExecutionPolicy Bypass -File .\run_license_server.ps1
+
+# 4) 开发模式启动客户端（或先跑命令行验证）
+powershell -ExecutionPolicy Bypass -File .\run_dev.ps1 --preflight
+powershell -ExecutionPolicy Bypass -File .\run_dev.ps1 --activate CEC-XXXXX-XXXXX-XXXXX-XXXXX
+powershell -ExecutionPolicy Bypass -File .\run_dev.ps1            # 打开 GUI
+
+# 5) 打包（需要先有 license_public_key.pem）
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+# 产物：dist\ClaudeEnvClient\ClaudeEnvClient.exe（整目录分发，约 45 MB）
+```
+
+> 注意：exe 需连同 `_internal` 整个目录一起分发；若某台机器策略禁止运行可执行文件（双击无反应/退出码 5），请换到普通目录运行。
+> 分发时把整个 `ClaudeEnvClient` 文件夹（含 `_internal`）一起拷走即可。
+
+## 客户端界面流程
+
+1. **授权码登录**：在「软件授权」区输入授权码 → 点「登录」。输入框默认掩码（`•`），点右侧「显示」可临时查看；无论登录成功还是失败都会清空输入框、重置掩码，并清除剪贴板里的授权码（只清含该授权码的剪贴板，不动无关内容）。授权服务器地址已内置为生产地址，界面不提供修改（防止误填本地地址）；仅在调试时可用环境变量 `CLAUDE_ENV_LICENSE_SERVER` 临时覆盖。
+   许可证用 Ed25519 签名，本地用 Windows DPAPI 加密保存；到期前 24h 起需联网复查，断网有 168h 宽限（`offlineGraceHours`）。
+2. **1. 只读预检**：检查系统/Chrome/Clash 控制器；读取 `Claude` 分组当前节点，经代理访问 `claude.ai/cdn-cgi/trace` 得到出口国家，并校验连接快照里链路经过 `Claude` 分组。
+3. **2. 生成变更预览**：按出口国家生成地区模板（GB 固定 en-GB + Europe/London；US 必须手选时区），列出每个项目是否需要变更，不写系统。
+4. **3. 创建还原点并应用**：再次预检 → 写计划到 `%LOCALAPPDATA%\ClaudeEnvClient\transactions\<id>\plan.json` → UAC 提权 worker 执行：
+   校验许可证 → 复核出口与链路 → `Checkpoint-Computer` 系统还原点 → 逐项应用并记录快照 → 全部校验通过才 `COMMITTED`；任一步失败按快照回滚。
+5. **撤销最近配置**：按最近事务快照恢复系统区域/时区、定位注册表、IPv6、字体、Chrome 策略（不需要许可证）。
+
+命令行等价物：
+
+```text
+main.py --preflight                         只读预检（JSON）
+main.py --dry-run [--no-chrome ...]         预检 + 计划预览（不落盘）
+main.py --activate <CODE>                   在线激活
+main.py --license-status                    查看/刷新许可证状态
+main.py --self-test                         版本、字体源、字体目录自检
+main.py --country US --us-timezone "Eastern Standard Time" ...   指定地区（默认 AUTO=跟随出口）
+```
+
+## 配置项（client_config.json）
+
+| 键 | 说明 | 默认 |
+|---|---|---|
+| `licenseServer` | 授权服务地址；非 `https://` 仅允许 `127.0.0.1` / `localhost`；**仅内置配置或 `CLAUDE_ENV_LICENSE_SERVER` 生效，用户级覆盖文件不能改它** | `https://new.chenbo.cc:18443` |
+| `licensePublicKeyFile` | 许可证验签公钥文件名（内置目录或 `%LOCALAPPDATA%\ClaudeEnvClient\`） | `license_public_key.pem` |
+| `clashController` / `clashSecret` | `auto` 时自动探测：`guardian.config.json`、`%ProgramData%\clash-verge-service\users\*\runtime\config.yaml`、`verge.yaml`、9097/9090 | `auto` |
+| `proxyPort` | 经 Clash 混合端口做出口 trace | `7897` |
+| `group` | Clash 分组名 | `Claude` |
+| `chromeExtensionId` | 32 位 a–p 的扩展 ID；无效时 GUI 默认不勾选 Chrome 项 | `REPLACE_WITH_EXTENSION_ID` |
+| `chromeExtensionUpdateUrl` | 扩展更新地址（Web Store 或自建 update.xml） | `https://clients2.google.com/service/update2/crx` |
+| `offlineGraceHours` | 断网宽限小时数 | `168` |
+| `requestTimeoutSec` | 网络请求超时 | `10` |
+
+用户级覆盖：`%LOCALAPPDATA%\ClaudeEnvClient\client_config.json`（只接受 `clashController`、`clashSecret`、`proxyPort`、`group`、`chromeExtensionId`、`chromeExtensionUpdateUrl` 这 6 个用户键；`licenseServer` 不在其中，避免旧配置把客户端指到本地地址），
+也可用环境变量 `CLAUDE_ENV_LICENSE_SERVER` / `CLAUDE_ENV_CLASH_CONTROLLER` / `CLAUDE_ENV_CLASH_SECRET` / `CLAUDE_ENV_PROXY_PORT` / `CLAUDE_ENV_CLASH_GROUP` / `CLAUDE_ENV_EXTENSION_ID`。
+调试时可用 `CLAUDE_ENV_HOME` 改变客户端数据目录（许可证、事务、日志）。
+
+## 授权服务器
+
+**生产环境（已部署）**：`https://new.chenbo.cc:18443`
+
+| 项 | 位置 / 值 |
+|---|---|
+| 服务代码 | `/opt/claude-license/server/`（root 所有，只读） |
+| 数据（私钥、DB） | `/var/lib/claude-license/`（专用服务用户，目录 700、文件 600） |
+| systemd | `claude-license.service`：专用低权限用户、`ProtectSystem=strict`、`NoNewPrivileges`、只监听 `127.0.0.1:18765` |
+| 对外入口 | nginx：`18443 ssl`，仅放行 `/v1/`，限速 30r/m，其余路径 404，隐藏上游 `Server` 头 |
+| 客户端内置公钥 | `license_public_key.pem`（服务器上的公钥副本） |
+
+管理命令（在服务器上执行，**私钥只在服务器上，不要拷回本地**）：
+
+```bash
+cd /opt/claude-license
+# 签发
+runuser -u claudelic -- env HOME=/var/lib/claude-license python3 -m server.manage issue \
+    --db /var/lib/claude-license/licenses.db --customer 张三 --days 365 --max-devices 1
+# 查看 / 吊销
+runuser -u claudelic -- env HOME=/var/lib/claude-license python3 -m server.manage list   --db /var/lib/claude-license/licenses.db
+runuser -u claudelic -- env HOME=/var/lib/claude-license python3 -m server.manage revoke --db /var/lib/claude-license/licenses.db --license-id <id>
+# 服务状态 / 日志
+systemctl status claude-license
+journalctl -u claude-license -n 50 --no-pager
+```
+
+接口：`POST /v1/activate`、`POST /v1/refresh`、`POST /v1/deactivate`、`GET /v1/health`，请求/响应均为 JSON。
+安全设计：激活码 PBKDF2-SHA256（24 万次）存储、refresh token 只存哈希、许可证 Ed25519 签名并绑定 `installationId`/设备数/有效期、客户端 DPAPI 加密保存、24h 复查 + 168h 断网宽限。
+
+本地联调（可选）：`license_admin.ps1 init` 会在 `server_data\` 自建一套**开发用**密钥与库，与生产密钥无关；
+本地联调时用环境变量 `CLAUDE_ENV_LICENSE_SERVER=http://127.0.0.1:18765`（或直接改 `client_config.json` 的内置值）并把开发公钥放进客户端目录，正式构建请保持生产公钥与 `https://new.chenbo.cc:18443`。
+
+## Chrome 扩展自动安装
+
+Chrome 的 `ExtensionInstallForcelist` 只能从「Web Store」或「带 update_url 的自建更新源」安装，所以需要先给扩展定 ID 并托管：
+
+```powershell
+# 1) 用本机 Chrome 打包（首次会生成 chrome-extension.pem，它决定扩展 ID，后续必须一直用它）
+& "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe" tools\pack_extension.py `
+    --update-url https://你的域名/ext/update.xml
+# 输出：chrome-extension.crx、chrome-extension.pem、server_data\extension\update.xml 和 Extension ID
+
+# 2) 把 chrome-extension.crx 与 update.xml 上传到你的服务器（/ext/ 目录）
+
+# 3) 在 client_config.json（或 GUI 的 Extension ID 输入框）填：
+#    "chromeExtensionId": "<上面算出的 ID>"
+#    "chromeExtensionUpdateUrl": "https://你的域名/ext/update.xml"
+```
+
+已用本机 Chrome 实测打包成功：扩展 ID `cmjmedbbkhmlbjjcpbcljjaghnkoafkk`（对应 `chrome-extension.pem`，版本 1.0.3）。
+如果不想自建更新源，也可以把 `chrome-extension/` 作为不公开（Unlisted）扩展发布到 Chrome Web Store，填商店分配的 ID、更新地址保持默认即可。
+
+## 测试
+
+```powershell
+$py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
+cd windows-client
+& $py -m unittest discover -s tests -t . -v
+```
+
+覆盖：地区模板（GB 自动 / US 必须选时区 / 其它地区拒绝）、DPAPI 加解密、激活→刷新→停用全链路、篡改签名被拒、
+TTF 与 TTC 字体克隆改名。当前结果：8/8 通过。
+
+## 故障排查
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `.venv\Scripts\python.exe` 退出码 5、`ensurepip` 失败 | 旧目录下可执行文件被限制；脚本已改用 `%LOCALAPPDATA%\ClaudeEnvClientBuild\venv`（新目录下 exe 可直接运行） |
+| 授权服务起不来，`WinError 10013` | 端口被 Windows 保留（如 8765 落在 8726–8825 保留段）；已默认改 18765，或换 `--port` |
+| `无法连接 Clash 控制器` | Clash Verge 没开、外部控制器没开，或 `guardian.config.json` 里 secret 不对；可用 `CLAUDE_ENV_CLASH_CONTROLLER=127.0.0.1:9097` + `CLAUDE_ENV_CLASH_SECRET=...` 指定 |
+| `选择地区 XX 与实际出口 YY 不一致` | 出口国家与所选地区不符，先在 Clash 里切好节点，或目标地区选 AUTO |
+| `创建系统还原点失败` | 系统保护未开启，或 24h 内已创建过还原点（Windows 默认频率限制） |
+| `Chrome 扩展自动安装需要有效的 Extension ID` | 按上一节打包扩展并填写 ID；或先取消勾选 Chrome 项 |
+| 应用后需要生效 | 系统区域/IPv6 需注销或重启；Chrome 需完全退出后重开 |
+
+## 已知限制（下一版可做）
+
+- 仅 Windows；macOS 版本未开始。
+- 未校验许可证 `features` 字段（目前只校验签名、设备、有效期）。
+- 字体克隆把 TTC 里多个字面统一改成同一英文家族名（如 `CEC Sans`），够用但不够精细。
+- GUI 未暴露 `chromeExtensionUpdateUrl`、`clashSecret` 等设置（改 `client_config.json` 或环境变量）。
+- 未做自动更新、崩溃上报、日志轮转。

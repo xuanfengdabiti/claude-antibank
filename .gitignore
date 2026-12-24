@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# PyInstaller / build artifacts
+windows-client/build/
+windows-client/dist/
+*.spec
+
+# Secrets (never commit private keys)
+windows-client/chrome-extension.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+
+# Runtime / logs
+*.log
+*.log.1
+logs/
+run/
+cec_linux.egg-info/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,14 @@
+{
+  "controller": "127.0.0.1:9097",
+  "secret": "",
+  "group": "Claude",
+  "proxyPort": 7897,
+  "expectCountry": "GB",
+  "claudeProc": "claude",
+  "exitEndpointIp": "",
+  "exitEndpointPort": "",
+  "pollSec": 2,
+  "okThreshold": 2,
+  "watchdogGuardSec": 45,
+  "watchdogWsSec": 30
+}

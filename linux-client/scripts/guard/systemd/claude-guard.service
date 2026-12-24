@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude egress guard (claude-env-client)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash @INSTALL_DIR@/scripts/guard/guard.sh
+Restart=always
+RestartSec=2
+User=root
+Environment=CLAUDE_GUARD_ROOT=@INSTALL_DIR@
+
+[Install]
+WantedBy=multi-user.target

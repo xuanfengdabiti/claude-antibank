@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Claude guard watchdog every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=claude-guard-watchdog.service
+
+[Install]
+WantedBy=timers.target

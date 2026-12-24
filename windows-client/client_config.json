@@ -1,0 +1,13 @@
+{
+  "appName": "Claude Environment Client",
+  "licenseServer": "https://new.chenbo.cc:18443",
+  "licensePublicKeyFile": "license_public_key.pem",
+  "clashController": "auto",
+  "clashSecret": "auto",
+  "proxyPort": 7897,
+  "group": "Claude",
+  "chromeExtensionId": "REPLACE_WITH_EXTENSION_ID",
+  "chromeExtensionUpdateUrl": "https://clients2.google.com/service/update2/crx",
+  "offlineGraceHours": 168,
+  "requestTimeoutSec": 10
+}
