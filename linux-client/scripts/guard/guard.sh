@@ -13,7 +13,8 @@ SECRET="$(guard_cfg secret "")"
 GROUP="$(guard_cfg group Claude)"
 PROXY_PORT="$(guard_cfg proxyPort 7897)"
 COUNTRY="$(guard_cfg expectCountry GB)"
-CLAUDE_PROC="$(guard_cfg claudeProc claude)"
+CLAUDE_PROC="$(guard_cfg claudeProcs claude)"
+CLAUDE_CMD_PATTERNS="$(guard_cfg claudeCmdPatterns '@anthropic-ai/claude-code,claude-code/cli.js')"
 EXIT_IP="$(guard_cfg exitEndpointIp "")"
 EXIT_PORT="$(guard_cfg exitEndpointPort "")"
 POLL_SEC="$(guard_cfg pollSec 2)"
@@ -38,7 +39,7 @@ api() { curl -fsS --max-time "${2:-1}" -H "Authorization: Bearer $SECRET" "http:
 mode_now() { api /configs 2 | sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1; }
 fix_mode() { curl -fsS --max-time 2 -X PATCH -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' -d '{"mode":"rule"}' "http://$CTRL_HOST/configs" >/dev/null 2>&1; }
 port_ok() { (exec 3<>"/dev/tcp/127.0.0.1/$PROXY_PORT") 2>/dev/null; }
-claude_running() { pgrep -x "$CLAUDE_PROC" >/dev/null 2>&1; }
+claude_running() { guard_claude_running; }
 tun_ok() {
   local j
   j="$(api /configs 1 || true)"
@@ -67,7 +68,8 @@ block_on() { nft delete table inet claude_guard 2>/dev/null || true; nft_ruleset
 block_off() { nft delete table inet claude_guard 2>/dev/null || true; }
 block() {
   if [ "$DRY" = "1" ]; then log "DRY-RUN would block: $1"; return; fi
-  pkill -x "$CLAUDE_PROC" 2>/dev/null && log "KILLED $CLAUDE_PROC"
+  killed="$(guard_kill_claude || true)"
+  [ -n "$killed" ] && log "KILLED claude pids: $killed"
   block_on; printf 'blocked' > "$STATE"; log "BLOCKED: $1"
 }
 unblock() {
@@ -76,7 +78,7 @@ unblock() {
 }
 
 fail=0; ok=0
-log "guard started group=$GROUP country=$COUNTRY port=$PROXY_PORT proc=$CLAUDE_PROC exit=${EXIT_IP:-?}:${EXIT_PORT:-?} dry=$DRY"
+log "guard started group=$GROUP country=$COUNTRY port=$PROXY_PORT procs=$CLAUDE_PROC cmdPatterns=$CLAUDE_CMD_PATTERNS exit=${EXIT_IP:-?}:${EXIT_PORT:-?} dry=$DRY"
 while :; do
   date '+%Y-%m-%dT%H:%M:%S%z' > "$HB"
   running=0; claude_running && running=1

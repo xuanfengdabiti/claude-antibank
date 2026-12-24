@@ -5,6 +5,8 @@
   "proxyPort": 7897,
   "expectCountry": "GB",
   "claudeProc": "claude",
+  "claudeProcs": "claude",
+  "claudeCmdPatterns": "@anthropic-ai/claude-code,claude-code/cli.js",
   "exitEndpointIp": "",
   "exitEndpointPort": "",
   "pollSec": 2,

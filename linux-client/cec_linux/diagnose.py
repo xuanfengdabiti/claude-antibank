@@ -14,7 +14,9 @@ from cec_linux import __version__, chrome as chrome_mod, firefox as firefox_mod,
 from cec_linux import logs as logs_mod, system_identity as sysid
 from cec_linux.clash import ClashClient, ClashError, candidate_configs
 from cec_linux.config import ClientConfig, bundle_root, config_root, state_root
-from cec_linux.util import is_root, read_text, sysroot, user_home, which
+from cec_linux.util import is_root, read_json, read_text, run, sysroot, user_home, which
+
+log = logs_mod.get_logger("diagnose")
 
 TOOL_NAMES = ("curl", "timedatectl", "localectl", "fc-cache", "fc-list", "fc-match", "nft", "sudo", "systemctl", "ip", "pgrep", "python3")
 
@@ -85,6 +87,64 @@ def clash_diagnose(config: ClientConfig) -> dict[str, Any]:
         "reachable": bool(reachable),
         "working": reachable[0] if reachable else None,
     }
+
+
+def guard_config() -> dict[str, Any]:
+    """Locate guardian.config.json used by scripts/guard (never returns secrets in reports)."""
+    candidates = [
+        bundle_root() / "guardian.config.json",
+        config_root() / "guardian.config.json",
+        Path("/etc/claude-env-client/guardian.config.json"),
+    ]
+    for path in candidates:
+        data = read_json(path, None)
+        if isinstance(data, dict) and data:
+            return {"path": str(path), **data}
+    return {}
+
+
+def _split_list(value: Any, default: list[str]) -> list[str]:
+    if value is None or value == "":
+        return list(default)
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [item.strip() for item in str(value).split(",") if item.strip()]
+
+
+def process_scan(guard_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Which processes would the guard treat as Claude (desktop / Claude Code CLI)?"""
+    procs = _split_list(guard_cfg.get("claudeProcs") or guard_cfg.get("claudeProc"), ["claude"])
+    patterns = _split_list(guard_cfg.get("claudeCmdPatterns"), ["@anthropic-ai/claude-code", "claude-code/cli.js"])
+    result: dict[str, Any] = {
+        "guardConfigPath": guard_cfg.get("path") or "",
+        "configuredProcs": procs,
+        "configuredPatterns": patterns,
+        "scanAvailable": bool(which("ps")),
+        "detected": [],
+        "claudeLike": [],
+    }
+    if not result["scanAvailable"]:
+        return result
+    try:
+        output = run(["ps", "-eo", "pid=,comm=,args="], timeout=5).stdout
+    except Exception as exc:  # noqa: BLE001
+        result["scanError"] = str(exc)
+        return result
+    node_like = {"node", "nodejs", "claude", "claude-code", "bun"}
+    for line in output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 2:
+            continue
+        pid, comm = parts[0], parts[1]
+        args = parts[2] if len(parts) > 2 else ""
+        entry = {"pid": pid, "comm": comm, "args": args[:220]}
+        if "claude" in comm.lower() or "claude" in args.lower():
+            if len(result["claudeLike"]) < 20:
+                result["claudeLike"].append(entry)
+        matched = comm in procs or (comm in node_like and any(pattern in args for pattern in patterns))
+        if matched:
+            result["detected"].append(entry)
+    return result
 
 
 def _browser_files(config: ClientConfig) -> dict[str, Any]:
@@ -166,6 +226,7 @@ def collect(config: ClientConfig | None = None, include_network: bool = True) ->
         },
         "browsers": _browser_files(config),
         "clash": clash_diagnose(config),
+        "processes": process_scan(guard_config()),
         "envOverrides": {
             key: ("***" if "SECRET" in key else value)
             for key, value in sorted(__import__("os").environ.items())
@@ -277,6 +338,26 @@ def format_report(report: dict[str, Any]) -> str:
             add("        " + item["content"].replace("\n", " ")[:300])
     for item in report["browsers"]["firefox"]:
         add(f"  [{'PASS' if item['hasBlock'] else 'WARN'}] Firefox {item['profile']} user.js 区块: {item['hasBlock']}")
+
+    add("")
+    add("-- 进程 / 守护匹配（Claude 桌面端 + Claude Code）--")
+    proc = report.get("processes") or {}
+    add(f"  guard 配置: {proc.get('guardConfigPath') or '(未找到 guardian.config.json，使用默认值)'}")
+    add(f"  精确进程名 claudeProcs: {', '.join(proc.get('configuredProcs') or []) or '-'}")
+    add(f"  命令行匹配 claudeCmdPatterns: {', '.join(proc.get('configuredPatterns') or []) or '-'}")
+    if not proc.get("scanAvailable"):
+        add("  [WARN] 未找到 ps，无法列出进程（仅 Linux 环境支持）")
+    else:
+        detected = proc.get("detected") or []
+        add(f"  [{'PASS' if detected else 'WARN'}] 守护会匹配到的 Claude 进程: {len(detected)} 个")
+        for item in detected:
+            add(f"        pid={item['pid']} comm={item['comm']} args={item['args']}")
+        claude_like = proc.get("claudeLike") or []
+        if claude_like:
+            add(f"  含 claude 字样的进程（参考，不一定被守护匹配）: {len(claude_like)} 个")
+            for item in claude_like:
+                add(f"        pid={item['pid']} comm={item['comm']} args={item['args']}")
+        add("  提示: Claude Code 若为 npm 版，进程是 node 跑 claude-code/cli.js；若上面的 args 没被匹配到，把它加进 guardian.config.json 的 claudeCmdPatterns")
 
     add("")
     add("-- 授权 --")

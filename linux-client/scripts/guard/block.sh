@@ -6,7 +6,7 @@ set -u
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 guard_require_cfg
 
-CLAUDE_PROC="$(guard_cfg claudeProc claude)"
+CLAUDE_PROC="$(guard_cfg claudeProcs claude)"
 EXIT_IP="$(guard_cfg exitEndpointIp "")"
 EXIT_PORT="$(guard_cfg exitEndpointPort "")"
 REASON="${1:-manual}"
@@ -14,7 +14,8 @@ LOG_DIR="$GUARD_ROOT/logs"
 mkdir -p "$LOG_DIR"
 export GUARD_LOG="$LOG_DIR/claude-guard.log"
 
-pkill -x "$CLAUDE_PROC" 2>/dev/null || true
+KILLED="$(guard_kill_claude || true)"
+[ -n "$KILLED" ] && guard_log "block.sh KILLED claude pids: $KILLED"
 nft delete table inet claude_guard 2>/dev/null || true
 {
   echo "table inet claude_guard {"
@@ -30,4 +31,4 @@ nft delete table inet claude_guard 2>/dev/null || true
   echo "}"
 } | nft -f - 2>/dev/null || true
 printf 'blocked' > "$LOG_DIR/claude-guard.state"
-guard_log "BLOCKED($REASON): killed $CLAUDE_PROC + nft claude_guard table"
+guard_log "BLOCKED($REASON): killed [${KILLED:-none}] + nft claude_guard table"

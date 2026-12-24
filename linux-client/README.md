@@ -160,11 +160,15 @@ cec deactivate
 
 对应指导文档附录 A 的 Linux 实现，与 CLI 独立，按需安装：
 
-- `guard.sh`：轮询守护（2s 廉价检查；无 Claude 且未封禁时跳过；控制器不可达/mode≠rule/端口/TUN/trace 国别异常 → 先 `pkill -x claude` 再 `nft` 封锁 → `logs/claude-guard.state=blocked`；连续 `okThreshold` 次健康 → 解封）。`CLAUDE_GUARD_DRY=1` 只记录不动作。
-- `block.sh`：事件守护/外部调用的封锁动作（先杀后封 + 写 state）。
+- `guard.sh`：轮询守护（2s 廉价检查；无 Claude 且未封禁时跳过；控制器不可达/mode≠rule/端口/TUN/trace 国别异常 → 先杀 Claude 进程再 `nft` 封锁 → `logs/claude-guard.state=blocked`；连续 `okThreshold` 次健康 → 解封）。`CLAUDE_GUARD_DRY=1` 只记录不动作。
+- **Claude 进程覆盖范围（桌面端 + Claude Code CLI）**：由两个配置共同决定：
+  - `claudeProcs`（默认 `claude`）：精确进程名，匹配原生 `claude` 二进制 / 桌面端；
+  - `claudeCmdPatterns`（默认 `@anthropic-ai/claude-code,claude-code/cli.js`）：命令行片段，只对 `node/nodejs/claude/claude-code/bun` 进程生效 —— 用来抓 **npm 版 Claude Code**（实际进程是 `node .../claude-code/cli.js`，进程名是 `node`）。
+  - 杀进程按 PID（`kill -9 <pid>`），不会误杀其他 node 进程；`cec diagnose` 的「进程 / 守护匹配」一节会列出当前会被匹配到的进程和所有含 claude 字样的进程，方便按实测调整。
+- `block.sh`：事件守护/外部调用的封锁动作（先杀后封 + 写 state，使用同一套进程匹配）。
 - `watchdog.sh`：心跳超时（guard 45s / ws-watch 30s）→ `systemctl restart`。
 - `systemd/`：`claude-guard.service`、`claude-guard-watchdog.service/.timer` 模板（`@INSTALL_DIR@` 由安装脚本替换）。
-- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProc/exitEndpointIp/exitEndpointPort/pollSec/okThreshold`。
+- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/exitEndpointIp/exitEndpointPort/pollSec/okThreshold`。
 
 ```bash
 cp scripts/guard/guardian.config.example.json /opt/claude-env-client/guardian.config.json
