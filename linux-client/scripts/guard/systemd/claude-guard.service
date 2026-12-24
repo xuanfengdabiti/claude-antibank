@@ -1,15 +1,16 @@
 [Unit]
-Description=Claude egress guard (claude-env-client)
+Description=Claude egress guard — event-driven watcher (claude-env-client)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/bin/bash @INSTALL_DIR@/scripts/guard/guard.sh
+ExecStart=/bin/bash @INSTALL_DIR@/cec-linux watch
 Restart=always
-RestartSec=2
+RestartSec=1
 User=root
 Environment=CLAUDE_GUARD_ROOT=@INSTALL_DIR@
+Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=multi-user.target

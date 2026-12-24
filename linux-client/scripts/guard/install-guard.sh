@@ -21,6 +21,7 @@ if [ ! -f "$CONFIG_PATH" ] && [ ! -f "/etc/claude-env-client/guardian.config.jso
 fi
 
 chmod +x "$SCRIPT_DIR"/*.sh
+[ -f "$INSTALL_DIR/cec-linux" ] && chmod +x "$INSTALL_DIR/cec-linux"
 mkdir -p "$INSTALL_DIR/logs" "$INSTALL_DIR/run"
 
 for unit in claude-guard.service claude-guard-watchdog.service claude-guard-watchdog.timer; do
@@ -29,10 +30,12 @@ done
 systemctl daemon-reload
 systemctl enable --now claude-guard.service
 systemctl enable --now claude-guard-watchdog.timer
-echo "==> 已安装并启动："
+echo "==> 已安装并启动（事件驱动实时守护 claude-guard.service）："
 systemctl --no-pager --full status claude-guard.service | head -n 12 || true
 systemctl --no-pager --full status claude-guard-watchdog.timer | head -n 8 || true
 echo
 echo "日志：$INSTALL_DIR/logs/claude-guard.log"
 echo "状态：$INSTALL_DIR/logs/claude-guard.state"
-echo "手动试运行（只记录不动作）：CLAUDE_GUARD_DRY=1 bash $SCRIPT_DIR/guard.sh"
+echo "只读体检（进程 / 健康 / WebSocket）：$INSTALL_DIR/cec-linux watch --once"
+echo "手动试运行（只记录不动作）：sudo $INSTALL_DIR/cec-linux watch --dry"
+echo "旧轮询兜底脚本（一般不用）：CLAUDE_GUARD_DRY=1 bash $SCRIPT_DIR/guard.sh"

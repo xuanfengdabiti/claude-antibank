@@ -336,6 +336,34 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_watch(args: argparse.Namespace) -> int:
+    from cec_linux import watcher as watcher_mod
+
+    root = watcher_mod.guard_root()
+    if args.once:
+        result = watcher_mod.run_once(root, dry=args.dry)
+        health = result.get("health") or {}
+        ws = result.get("ws") or {}
+        lines = [
+            f"守护配置: {result['config']}",
+            f"状态: {result['state']}（dry={result['dry']}）",
+            f"健康检查: {'通过' if health.get('ok') else '异常 - ' + str(health.get('problem') or '')}"
+            + (f"（出口 {health.get('loc')}）" if health.get("loc") else ""),
+            f"Clash WebSocket: {'连接正常（/connections + /logs 实时事件可用）' if ws.get('ok') else '失败 - ' + str(ws.get('error') or '')}",
+            f"被守护进程: {len(result.get('guarded') or [])} 个",
+        ]
+        for item in result.get("guarded") or []:
+            lines.append(f"  pid={item['pid']} via={item['via']} comm={item['comm']} cmd={item['cmdline'][:120]}")
+        emit(result, args.json, "\n".join(lines))
+        return 0 if result.get("ok") else 1
+    if not args.dry and not is_root():
+        raise RuntimeError(
+            "守护需要 root 权限（nft 封锁、内核进程事件）：请用 sudo cec watch，"
+            "或 sudo bash scripts/guard/install-guard.sh 安装为 systemd 服务。"
+        )
+    return watcher_mod.run_watch(root, dry=args.dry)
+
+
 def cmd_self_test(args: argparse.Namespace) -> int:
     import platform
 
@@ -466,6 +494,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_json(p)
     add_verbose(p)
     p.set_defaults(func=cmd_deactivate)
+
+    p = sub.add_parser("watch", help="事件驱动守护（实时：内核进程事件 + 路由事件 + Clash WebSocket）")
+    p.add_argument("--dry", action="store_true", help="只记录不动作（不杀进程、不写 nft、不改 state）")
+    p.add_argument("--once", action="store_true", help="只做一次只读检查并输出（进程 / 健康 / WebSocket），不进入守护循环")
+    add_json(p)
+    add_verbose(p)
+    p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("self-test", help="环境自检")
     add_json(p)

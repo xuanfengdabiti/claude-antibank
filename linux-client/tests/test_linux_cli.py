@@ -3,8 +3,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
+import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cec_linux import chrome, engine as engine_mod, firefox, fonts, ipv6, licensing, proxyenv, regions, system_identity  # noqa: E402
+from cec_linux import chrome, engine as engine_mod, firefox, fonts, ipv6, licensing, proxyenv, regions, system_identity, watcher  # noqa: E402
 from cec_linux.config import ClientConfig  # noqa: E402
 from cec_linux.engine import Engine  # noqa: E402
 
@@ -316,6 +320,396 @@ class LicensingTests(LinuxCliTestCase):
         bad = b64(raw.replace(b"x", b"y")) + "." + b64(private.sign(raw))
         with self.assertRaises(Exception):
             licensing.verify_payload(bad, public)
+
+
+class GuardConfigTests(unittest.TestCase):
+    def test_example_config_loads(self) -> None:
+        example = json.loads((ROOT / "scripts" / "guard" / "guardian.config.example.json").read_text(encoding="utf-8"))
+        cfg = watcher.GuardConfig.from_dict(example)
+        self.assertEqual(cfg.claude_procs, ["claude"])
+        self.assertEqual(cfg.client_procs, ["agentero", "Agentero"])
+        self.assertEqual(cfg.claude_cmd_patterns, ["@anthropic-ai/claude-code", "claude-code/cli.js"])
+        self.assertTrue(cfg.strict_network)
+        self.assertTrue(cfg.require_tun)
+        self.assertEqual(cfg.expect_country, "GB")
+        self.assertEqual(cfg.reconcile_sec, 10.0)
+        self.assertEqual(cfg.fail_threshold, 2)
+        self.assertEqual(cfg.ws_dead_sec, 3.0)
+        self.assertEqual(cfg.dial_fail_threshold, 2)
+
+    def test_list_values_accept_comma_string(self) -> None:
+        cfg = watcher.GuardConfig.from_dict({"clientProcs": "agentero, Agentero", "claudeCmdPatterns": ["cli.js"]})
+        self.assertEqual(cfg.client_procs, ["agentero", "Agentero"])
+        self.assertEqual(cfg.claude_cmd_patterns, ["cli.js"])
+
+    def test_controller_host_port(self) -> None:
+        self.assertEqual(watcher.GuardConfig(controller="127.0.0.1:9097").controller_host_port(), ("127.0.0.1", 9097))
+        self.assertEqual(watcher.GuardConfig(controller="http://10.0.0.2:9090/").controller_host_port(), ("10.0.0.2", 9090))
+
+
+class WatcherMatchTests(unittest.TestCase):
+    cfg = watcher.GuardConfig()
+
+    def test_claude_desktop(self) -> None:
+        info = watcher.ProcInfo(pid=100, ppid=1, comm="claude", cmdline="/usr/bin/claude --version")
+        self.assertEqual(watcher.classify(info, self.cfg, self_pid=999), "claudeProcs")
+
+    def test_claude_code_npm(self) -> None:
+        info = watcher.ProcInfo(101, 1, "node", "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js")
+        self.assertEqual(watcher.classify(info, self.cfg, self_pid=999), "claudeCmdPatterns")
+        other = watcher.ProcInfo(102, 1, "node", "node /home/u/app/server.js")
+        self.assertIsNone(watcher.classify(other, self.cfg, self_pid=999))
+        bash = watcher.ProcInfo(103, 1, "bash", "grep @anthropic-ai/claude-code")
+        self.assertIsNone(watcher.classify(bash, self.cfg, self_pid=999))
+
+    def test_agentero_root(self) -> None:
+        info = watcher.ProcInfo(200, 1, "agentero", "/usr/bin/agentero")
+        self.assertEqual(watcher.classify(info, self.cfg, self_pid=999), "clientProcs")
+
+    def test_client_tree_descendant(self) -> None:
+        table = {
+            1: watcher.ProcInfo(1, 0, "systemd", ""),
+            200: watcher.ProcInfo(200, 1, "agentero", "/usr/bin/agentero"),
+            201: watcher.ProcInfo(201, 200, "claude", "claude"),
+        }
+        with mock.patch.object(watcher, "read_proc", side_effect=lambda pid: table.get(pid)):
+            info = watcher.ProcInfo(205, 201, "codex", "codex")
+            self.assertEqual(watcher.classify(info, self.cfg, self_pid=999), "clientProcs-tree")
+
+    def test_self_commands_and_self_pid_excluded(self) -> None:
+        guard = watcher.ProcInfo(300, 1, "claude", "/bin/bash /opt/guard.sh")
+        self.assertIsNone(watcher.classify(guard, self.cfg, self_pid=999))
+        watcher_self = watcher.ProcInfo(301, 1, "python3", "python3 main.py watch")
+        self.assertIsNone(watcher.classify(watcher_self, self.cfg, self_pid=999))
+        same = watcher.ProcInfo(302, 1, "claude", "claude")
+        self.assertIsNone(watcher.classify(same, self.cfg, self_pid=302))
+
+    def test_collect_tree(self) -> None:
+        table = {
+            1: watcher.ProcInfo(1, 0, "init", ""),
+            10: watcher.ProcInfo(10, 1, "agentero", ""),
+            11: watcher.ProcInfo(11, 10, "bash", ""),
+            12: watcher.ProcInfo(12, 11, "claude", ""),
+            20: watcher.ProcInfo(20, 1, "other", ""),
+        }
+        self.assertEqual(watcher.collect_tree(table, {10}), {10, 11, 12})
+
+
+class NetlinkParseTests(unittest.TestCase):
+    @staticmethod
+    def _proc_msg(what: int, data: bytes) -> bytes:
+        cn = struct.pack("=IIIIHH", watcher.CN_IDX_PROC, watcher.CN_VAL_PROC, 0, 0, 16 + len(data), 0)
+        body = cn + struct.pack("=IIQ", what, 0, 0) + data
+        return struct.pack("=IHHII", 16 + len(body), watcher.NLMSG_DONE, 0, 0, 1234) + body
+
+    def test_parse_fork_exec_exit(self) -> None:
+        fork = self._proc_msg(watcher.PROC_EVENT_FORK, struct.pack("=IIII", 100, 100, 200, 200))
+        exec_ = self._proc_msg(watcher.PROC_EVENT_EXEC, struct.pack("=II", 200, 200))
+        exit_ = self._proc_msg(watcher.PROC_EVENT_EXIT, struct.pack("=IIII", 200, 200, 0, 9))
+        self.assertEqual(
+            watcher.parse_proc_events(fork + exec_ + exit_),
+            [("fork", 200, 200), ("exec", 200, 200), ("exit", 200, 200)],
+        )
+
+    def test_ignore_foreign_messages(self) -> None:
+        foreign = struct.pack("=IHHII", 16 + 20, watcher.NLMSG_DONE, 0, 0, 1) + struct.pack("=IIIIHH", 9, 9, 0, 0, 0, 0)
+        self.assertEqual(watcher.parse_proc_events(foreign), [])
+
+    def test_parse_link_and_route(self) -> None:
+        link_body = struct.pack("=BBHiII", 0, 0, 1, 3, watcher.IFF_UP | watcher.IFF_RUNNING, 0)
+        link = struct.pack("=IHHII", 16 + len(link_body), watcher.RTM_NEWLINK, 0, 0, 0) + link_body
+        route_body = struct.pack("=BBBBBBBB", 2, 0, 0, 0, 254, 3, 0, 1) + struct.pack("=I", 0)
+        route = struct.pack("=IHHII", 16 + len(route_body), watcher.RTM_DELROUTE, 0, 0, 0) + route_body
+        self.assertEqual(
+            watcher.parse_route_events(link + route),
+            [("link", 3, watcher.IFF_UP | watcher.IFF_RUNNING), ("route", 0, 1)],
+        )
+
+
+class WebSocketParseTests(unittest.TestCase):
+    def test_text_and_ping(self) -> None:
+        buf = watcher.WSBuffer()
+        self.assertEqual(buf.feed(bytes([0x81, 0x05]) + b"hello"), [("text", "hello")])
+        self.assertEqual(buf.feed(bytes([0x89, 0x02]) + b"hi"), [("ping", b"hi")])
+
+    def test_partial_and_fragmented(self) -> None:
+        buf = watcher.WSBuffer()
+        self.assertEqual(buf.feed(bytes([0x81, 0x05]) + b"he"), [])
+        self.assertEqual(buf.feed(b"llo"), [("text", "hello")])
+        buf2 = watcher.WSBuffer()
+        self.assertEqual(buf2.feed(bytes([0x01, 0x03]) + b"abc"), [])
+        self.assertEqual(buf2.feed(bytes([0x80, 0x03]) + b"def"), [("text", "abcdef")])
+
+    def test_extended_length(self) -> None:
+        buf = watcher.WSBuffer()
+        payload = b"x" * 200
+        frame = bytes([0x81, 126]) + struct.pack("!H", 200) + payload
+        events = buf.feed(frame)
+        self.assertEqual(events[0][0], "text")
+        self.assertEqual(len(events[0][1]), 200)
+
+    def test_close_frame(self) -> None:
+        buf = watcher.WSBuffer()
+        self.assertEqual(buf.feed(bytes([0x88, 0x00])), [("close", b"")])
+
+
+class MiniWSTest(unittest.TestCase):
+    def test_handshake_and_message(self) -> None:
+        import base64
+        import hashlib
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        received: dict[str, str] = {}
+
+        def serve() -> None:
+            conn, _addr = server.accept()
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            text = data.decode("utf-8", errors="replace")
+            received["req"] = text
+            key = ""
+            for line in text.split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            ).decode()
+            conn.sendall((
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode())
+            conn.sendall(bytes([0x81, 0x0B]) + b"hello world")
+            time.sleep(0.3)
+            conn.close()
+            server.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        ws = watcher.MiniWS("127.0.0.1", port, "/logs", "s3cret", connect_timeout=3.0)
+        ws.connect()
+        events: list[tuple[str, object]] = []
+        deadline = time.time() + 3
+        while time.time() < deadline and not events:
+            try:
+                events.extend(ws.recv_events())
+            except watcher.WSClosed:
+                break
+            if not events:
+                time.sleep(0.02)
+        ws.close()
+        thread.join(timeout=2)
+        self.assertIn("GET /logs HTTP/1.1", received.get("req", ""))
+        self.assertIn("Authorization: Bearer s3cret", received.get("req", ""))
+        self.assertEqual(events[0], ("text", "hello world"))
+
+    def test_handshake_rejected(self) -> None:
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        def serve() -> None:
+            conn, _addr = server.accept()
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            conn.close()
+            server.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        ws = watcher.MiniWS("127.0.0.1", port, "/logs", "", connect_timeout=3.0)
+        with self.assertRaises(watcher.WSClosed):
+            ws.connect()
+        thread.join(timeout=2)
+
+
+class MihomoPayloadTests(unittest.TestCase):
+    cfg = watcher.GuardConfig()
+
+    def test_chain_violation(self) -> None:
+        bad = {"connections": [{"metadata": {"process": "claude", "host": "api.anthropic.com"}, "chains": ["DIRECT"]}]}
+        violation, details, activity = watcher.check_connections(bad, self.cfg)
+        self.assertTrue(violation)
+        self.assertTrue(activity)
+        self.assertIn("claude->api.anthropic.com", details[0])
+
+    def test_chain_ok_and_transient(self) -> None:
+        ok = {"connections": [{"metadata": {"process": "claude"}, "chains": ["Claude", "UK-Node-01"]}]}
+        self.assertEqual(watcher.check_connections(ok, self.cfg), (False, [], True))
+        empty = {"connections": [{"metadata": {"process": "claude"}, "chains": []}]}
+        self.assertEqual(watcher.check_connections(empty, self.cfg), (False, [], False))
+        other = {"connections": [{"metadata": {"process": "firefox"}, "chains": ["DIRECT"]}]}
+        self.assertEqual(watcher.check_connections(other, self.cfg), (False, [], False))
+        agentero = {"connections": [{"metadata": {"process": "agentero"}, "chains": ["DIRECT"]}]}
+        self.assertTrue(watcher.check_connections(agentero, self.cfg)[0])
+
+    def test_dial_failure(self) -> None:
+        self.assertTrue(watcher.is_dial_failure(
+            "[TCP] dial Claude (match Rule) 127.0.0.1:5000 --> claude.ai:443 error: dial tcp 1.2.3.4:443: i/o timeout",
+            self.cfg,
+        ))
+        self.assertTrue(watcher.is_dial_failure("dial DIRECT (match ...) error: connection refused claude.ai:443", self.cfg))
+        self.assertFalse(watcher.is_dial_failure("[TCP] dial Claude (match Rule) 127.0.0.1:1 --> x.com:443 ok", self.cfg))
+        self.assertFalse(watcher.is_dial_failure("[DNS] resolve failed for unrelated.com", self.cfg))
+
+    def test_ws_log_entry_filter(self) -> None:
+        self.assertFalse(watcher.is_ws_log_failure({"type": "info", "payload": "dial Claude error"}, self.cfg))
+        self.assertTrue(watcher.is_ws_log_failure({"type": "warning", "payload": "dial Claude (match) error: timeout"}, self.cfg))
+
+
+class NftRulesetTests(unittest.TestCase):
+    def test_default_ruleset(self) -> None:
+        text = watcher.nft_ruleset_text(watcher.GuardConfig())
+        self.assertIn("table inet claude_guard", text)
+        self.assertIn('oifname "lo" accept', text)
+        self.assertIn("counter drop", text)
+        self.assertNotIn("daddr", text)
+
+    def test_exit_endpoint_allow(self) -> None:
+        text = watcher.nft_ruleset_text(watcher.GuardConfig(exit_ip="203.0.113.10", exit_port=443))
+        self.assertIn("ip daddr 203.0.113.10 tcp dport 443 accept", text)
+        self.assertIn("ip daddr 203.0.113.10 udp dport 443 accept", text)
+        v6 = watcher.nft_ruleset_text(watcher.GuardConfig(exit_ip="2001:db8::1", exit_port=443))
+        self.assertIn("ip6 daddr 2001:db8::1 tcp dport 443 accept", v6)
+
+
+class FakeChecker:
+    def __init__(self, result: watcher.CheckResult):
+        self.result = result
+        self.calls = 0
+
+    def check(self) -> watcher.CheckResult:
+        self.calls += 1
+        return self.result
+
+
+class WatcherStateMachineTests(LinuxCliTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._patches = [
+            mock.patch.object(watcher.GuardActions, "kill_guarded", lambda _self: []),
+            mock.patch.object(watcher.GuardActions, "_nft_apply", lambda _self, _text: True),
+            mock.patch.object(watcher.GuardActions, "_nft_delete", lambda _self: None),
+        ]
+        for patcher in self._patches:
+            patcher.start()
+
+    def tearDown(self) -> None:
+        for patcher in self._patches:
+            patcher.stop()
+        super().tearDown()
+
+    def _make(self, result: watcher.CheckResult, running: bool = True) -> tuple[watcher.Watcher, FakeChecker, watcher.GuardActions]:
+        cfg = watcher.GuardConfig(reconcile_sec=10.0, fail_threshold=2, ok_threshold=2, trace_min_interval_sec=1.0)
+        root = self.temp / "guard"
+        actions = watcher.GuardActions(cfg, root)
+        checker = FakeChecker(result)
+        self.now = 100.0
+        guarded = {123: ("claudeProcs", watcher.ProcInfo(123, 1, "claude", "claude"))} if running else {}
+        obj = watcher.Watcher(
+            cfg, root, checker=checker, actions=actions, clock=lambda: self.now, scan=lambda: dict(guarded)
+        )
+        return obj, checker, actions
+
+    def test_activation_healthy_keeps_open(self) -> None:
+        obj, checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        self.assertEqual(obj.evaluate("guarded process exec", quick_retry=True), "healthy")
+        self.assertEqual(actions.state(), "open")
+        self.assertEqual(checker.calls, 1)
+
+    def test_activation_hard_failure_blocks_immediately(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(False, "exit US != GB", hard=True, loc="US"))
+        self.assertEqual(obj.evaluate("guarded process exec", quick_retry=True), "blocked")
+        self.assertEqual(actions.state(), "blocked")
+
+    def test_idle_skips_check(self) -> None:
+        obj, checker, _actions = self._make(watcher.CheckResult(False, "controller unreachable", hard=True), running=False)
+        self.assertEqual(obj.evaluate("reconcile"), "idle")
+        self.assertEqual(checker.calls, 0)
+
+    def test_soft_failure_counts_then_blocks(self) -> None:
+        obj, checker, actions = self._make(watcher.CheckResult(False, "mode=global", hard=False))
+        self.assertEqual(obj.evaluate("guarded process exec", quick_retry=True), "failed")
+        self.assertIsNotNone(obj.retry_at)
+        self.now += 0.5
+        self.assertEqual(obj.evaluate("retry"), "blocked")
+        self.assertEqual(actions.state(), "blocked")
+        self.assertEqual(checker.calls, 2)
+
+    def test_blocked_needs_ok_threshold_to_unblock(self) -> None:
+        obj, checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        actions.block("test")
+        self.assertEqual(actions.state(), "blocked")
+        self.assertEqual(obj.evaluate("recovery check"), "healthy")
+        self.assertEqual(actions.state(), "blocked")
+        self.assertEqual(obj.evaluate("recovery check"), "healthy")
+        self.assertEqual(actions.state(), "open")
+
+    def test_dial_failures_block(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        entry = {"type": "warning", "payload": "[TCP] dial Claude (match Rule) 127.0.0.1:1 --> claude.ai:443 error: timeout"}
+        self.assertEqual(obj.on_log(entry), "failed")
+        self.assertEqual(actions.state(), "open")
+        self.assertEqual(obj.on_log(entry), "blocked")
+        self.assertEqual(actions.state(), "blocked")
+
+    def test_connection_chain_violation_blocks(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        payload = {"connections": [{"metadata": {"process": "claude", "host": "claude.ai"}, "chains": ["DIRECT"]}]}
+        self.assertEqual(obj.on_connections(payload), "blocked")
+        self.assertEqual(actions.state(), "blocked")
+
+    def test_connection_activity_triggers_trace(self) -> None:
+        obj, checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        payload = {"connections": [{"metadata": {"process": "claude", "host": "claude.ai"}, "chains": ["Claude", "n"]}]}
+        self.assertEqual(obj.on_connections(payload), "healthy")
+        self.assertEqual(checker.calls, 1)
+        # throttled within traceMinIntervalSec
+        self.assertEqual(obj.on_connections(payload), "idle")
+        self.assertEqual(checker.calls, 1)
+        self.now += 2.0
+        obj.on_connections(payload)
+        self.assertEqual(checker.calls, 2)
+        self.assertEqual(actions.state(), "open")
+
+    def test_ws_dead_blocks_when_guarded_running(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        obj.ws_connected = False
+        obj.ws_lost_at = 100.0
+        self.now = 102.0
+        obj.check_ws_deadline()
+        self.assertEqual(actions.state(), "open")
+        self.now = 104.0
+        obj.check_ws_deadline()
+        self.assertEqual(actions.state(), "blocked")
+
+    def test_ws_dead_ignored_when_idle(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"), running=False)
+        obj.ws_lost_at = 100.0
+        self.now = 110.0
+        obj.check_ws_deadline()
+        self.assertEqual(actions.state(), "open")
+
+    def test_network_link_down_blocks(self) -> None:
+        obj, checker, actions = self._make(watcher.CheckResult(False, "controller unreachable", hard=True))
+        self.assertFalse(obj.on_network_events([("link", 3, 0)]))
+        self.assertEqual(actions.state(), "blocked")
+        self.assertEqual(checker.calls, 1)
+
+    def test_network_link_up_schedules_verify(self) -> None:
+        obj, checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        self.assertTrue(obj.on_network_events([("link", 3, watcher.IFF_UP | watcher.IFF_RUNNING)]))
+        self.assertEqual(actions.state(), "open")
+        self.assertEqual(checker.calls, 0)
+        self.assertFalse(obj.on_network_events([("route", 0, 1)]))
+        self.assertEqual(actions.state(), "open")
 
 
 if __name__ == "__main__":

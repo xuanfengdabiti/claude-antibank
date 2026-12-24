@@ -26,7 +26,7 @@ linux-client/
 ├─ scripts/
 │  ├─ install.sh / uninstall.sh   安装到 /opt/claude-env-client（或 --user）
 │  ├─ check.sh                    一键只读体检（PASS/WARN/FAIL）
-│  └─ guard/                      守护脚本（guard.sh / block.sh / watchdog.sh / systemd 单元）
+│  └─ guard/                      守护（事件驱动 cec_linux/watcher.py + 旧轮询 guard.sh / block.sh / watchdog.sh / systemd 单元）
 └─ tests/test_linux_cli.py    17 个单元测试（unittest）
 ```
 
@@ -64,6 +64,7 @@ sudo bash scripts/install.sh            # 装到 /opt/claude-env-client + /usr/l
 | `cec status` | 当前环境状态：时区 / 语言 / IPv6 / 字体 / 浏览器策略 / 配置 |
 | `cec diagnose [--no-network]` | **完整环境诊断**（推荐出错先跑）：系统/依赖/工具/配置/所有 Clash 控制器候选逐个探测/出口与链路/时区语言/IPv6/字体/浏览器策略/授权/授权服务器健康检查/最近日志；保存 `diagnose-<时间>.txt` + `.json` 到状态目录 `logs/` 并打印路径 |
 | `cec logs [-n 60]` | 显示日志文件路径与末尾 N 行（默认 60） |
+| `cec watch [--dry] [--once]` | **事件驱动实时守护**（内核进程事件 + 路由事件 + Clash WebSocket）；`--once` 只读体检（被守护进程 / 健康 / WebSocket），`--dry` 只记录不动作；需要 root（`sudo cec watch`） |
 | `cec activate <授权码>` | 用授权码激活本机（生产服务器 `https://new.chenbo.cc:18443`） |
 | `cec license-status [--offline]` | 查看/联网复查授权状态 |
 | `cec deactivate` | 解除本机授权绑定 |
@@ -158,61 +159,72 @@ cec deactivate
 
 > 已实测：`cec activate` → 已激活（customer chenbo）→ `license-status` → `deactivate` 解绑成功。
 
-## 守护脚本（`scripts/guard/`，可选）
+## 实时守护（`cec watch` / `scripts/guard/`，可选）
 
-对应指导文档附录 A 的 Linux 实现，与 CLI 独立，按需安装。**守护覆盖 Claude 桌面端、Claude Code CLI，以及第三方客户端（如 [Agentero](https://github.com/poco-ai/Agentero)）**；网络断开/代理异常时 **fail-closed（断网即不可用）**。
+**事件驱动，不轮询**：内核/套接字事件到达即判定、即封锁（毫秒级），覆盖 **Claude 桌面端、Claude Code CLI、第三方客户端（如 [Agentero](https://github.com/poco-ai/Agentero)）**；网络断开/代理异常时 **fail-closed（断网即不可用）**。对应指导文档 §4 的「事件通道 + 兜底」双路设计，Linux 用纯 Python 标准库实现（`cec_linux/watcher.py`，无需 Node）。
+
+### 实时事件通道（检测主路径）
+
+| 事件源 | 实现 | 触发动作 | 延迟 |
+|---|---|---|---|
+| 进程启动/exec/改名 | netlink proc connector（`CN_IDX_PROC`，内核直接推送 `FORK/EXEC/COMM/EXIT`） | 被守护进程（或其进程树成员）一启动就做完整健康校验；不健康**立即**杀进程 + `nft` 封锁 | 毫秒级 |
+| 断网/链路变化 | rtnetlink（`RTMGRP_LINK \| ROUTE \| ADDR`）：非 `lo` 网卡丢 `IFF_RUNNING`、默认路由被删、TUN 消失 | 立即校验；异常立即封锁；链路恢复后校验通过自动解封 | 毫秒级 |
+| Claude 连接链走错 | mihomo WebSocket `/connections`（长连接推送快照） | 被守护进程的连接 `chains` 不含 `group`（如 `Claude`）→ 立即封锁；空 `chains`（Clash 重载瞬态）忽略；被守护进程有连接活动 → 触发 trace 校验 | 毫秒–1s |
+| 节点/出口拨号失败 | mihomo WebSocket `/logs?level=warning` | 含 `dial` + 错误词，且涉及 `group` / `claude.ai` / `anthropic` / 被守护进程名 → 窗口（`dialFailWindowSec`，默认 10s）内累计 `dialFailThreshold`（默认 2）次 → 封锁 | 秒级 |
+| 控制器失联 | WebSocket 断开/关闭 | 断开超过 `wsDeadSec`（默认 3s）且被守护进程在运行（或处于封锁态）→ 封锁；自动重连（`wsReconnectSec`） | 3s |
+
+**兜底对账**：`reconcileSec`（默认 10s）做一次全量对账，只在 proc connector 不可用或事件丢失时兜底；proc connector 打不开时自动缩短为 2s 并在日志说明。它不是检测主路径。
 
 ### 覆盖哪些程序
 
 | 目标 | 匹配方式（`guardian.config.json`） | 说明 |
 |---|---|---|
-| Claude 桌面端 / 原生二进制 Claude Code | `claudeProcs`（默认 `claude`） | 精确进程名（`pgrep -x`） |
+| Claude 桌面端 / 原生二进制 Claude Code | `claudeProcs`（默认 `claude`） | 进程名精确匹配 |
 | npm 版 Claude Code | `claudeCmdPatterns`（默认 `@anthropic-ai/claude-code,claude-code/cli.js`） | 命令行片段，仅对 `node/nodejs/claude/claude-code/bun` 进程生效（npm 版是 `node .../claude-code/cli.js`，进程名是 `node`） |
-| 第三方客户端（Agentero 等） | `clientProcs`（默认 `agentero,Agentero`） | 匹配根进程 **及其整棵进程树**：Tauri 的 WebKit 子进程、以及通过 ACP spawn 的 `claude`/`codex`/`opencode` 子进程都会被一起识别/杀掉 |
-| 其它 AI CLI（可选） | 自行加到 `claudeProcs` / `clientProcs` / `claudeCmdPatterns` | `cec diagnose` 的「进程 / 守护匹配」会列出所有含 `claude/agentero/anthropic/codex/opencode` 字样的进程及会被匹配到的进程（`via` 标明规则），按实测补配置 |
+| 第三方客户端（Agentero 等） | `clientProcs`（默认 `agentero,Agentero`） | 根进程 **及其整棵进程树**：Tauri 的 WebKit 子进程、通过 ACP spawn 的 `claude`/`codex`/`opencode` 子进程都会在启动事件里被识别、被一起杀掉 |
+| 其它 AI CLI（可选） | 自行加到 `claudeProcs` / `clientProcs` / `claudeCmdPatterns` | `cec diagnose` 的「进程 / 守护匹配」与 `cec watch --once` 会列出会被匹配到的进程（`via` 标明规则），按实测补配置 |
 
-- 杀进程按匹配到的 PID `kill -9`（含进程树），不会误杀其他 node 进程；日志记录 `KILLED claude pids: ...`。
+- 杀进程按匹配到的 PID（含进程树）`kill -9`，不会误杀其他 node 进程；日志记录 `KILLED guarded pids: ...`。
 - 第三方客户端（Agentero）通过 ACP（stdio）拉起 Claude Code/Codex/OpenCode，**出网主力是被 spawn 的 agent 子进程**；进程树匹配 + Claude Code 规则双保险。
 - 客户端层：`cec apply --proxy-env` 会写用户级 `HTTP(S)_PROXY`（不用 TUN 时让 CLI/第三方客户端也走 Clash）；用 TUN 时由 Clash 接管。
 
-### 断网 / 代理异常 = 立即不可用（fail-closed）
-
-`guard.sh` 每 `pollSec`（默认 2s）检查；以下任一情况都算异常，连续 `failThreshold`（默认 2，约 4–6s）次后**杀进程 + `nft` 封锁**（`logs/claude-guard.state=blocked`）：
+### 健康校验（任一不通过即 fail-closed）
 
 | 检查 | 异常判定 |
 |---|---|
-| 控制器 | 不可达 / 超时 |
-| 模式 | `mode != rule`（会先尝试自动改回 rule，仍失败则算异常） |
+| 控制器 | 不可达 / 超时 / HTTP 错误 |
+| 模式 | `mode != rule`（先自动 PATCH 回 `rule`，0.4s 后复检仍不对 → 计数，达 `failThreshold` 封锁） |
 | 代理端口 | `127.0.0.1:<proxyPort>` 关闭 |
 | TUN | 未启用（`requireTun=true` 时） |
-| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace` 失败/超时/无 `loc`（**`strictNetwork=true` 时算失败**；这是「断网就不能用」的关键）或 `loc != expectCountry`（立即封锁，不等阈值） |
+| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 且 `strictNetwork=true` → **立即**封锁（「断网就不能用」的关键） |
 
-- 封锁时 `nft` 规则：只放行回环（与 `exitEndpointIp:exitEndpointPort` 若配置），其余出站 `drop` —— 即使客户端试图直连也会被内核挡住。
-- 恢复：连续 `okThreshold`（默认 2）次检查全部健康后自动解封（`unblock`）。
-- 无 Claude/Claude Code/第三方客户端运行且未处于封锁态时跳过检查（空闲不空转）；一旦它们启动，2s 内完成首轮检查。
-- 开关：`strictNetwork`（默认 `true`；设 `false` 则 trace 超时只记录不封锁，恢复旧行为）、`requireTun`（默认 `true`）、`failThreshold`、`okThreshold`、`pollSec`、`traceTimeoutSec`。
-- 调试：`CLAUDE_GUARD_DRY=1 bash scripts/guard/guard.sh` 只写日志不杀不封。
+- 封锁动作：先 `kill -9` 所有被守护 PID（含进程树），再 `nft` 建 `table inet claude_guard`：只放行 `lo`（与 `exitEndpointIp:exitEndpointPort` 若配置），其余出站 `drop`，写 `logs/claude-guard.state=blocked`。进程改名/重启/换客户端都绕不过内核封锁。
+- 解封：健康校验连续通过 `okThreshold`（默认 2）次后删除 nft 表、`state=open`。封锁态下每 `blockedRecheckSec`（默认 3s）复检一次，恢复即通。
+- 无被守护进程运行且未封锁时不做任何校验（空闲零开销，不空转）。
+- 调试：`sudo cec watch --dry`（只记录不杀不封）、`cec watch --once`（只读体检：被守护进程 / 健康 / WebSocket 连通性）。
 
-### 文件
-
-- `guard.sh`：轮询守护（状态机 `open → blocked → open`，见上表）。
-- `block.sh`：事件守护/外部调用的封锁动作（先杀后封 + 写 state，使用同一套进程匹配）。
-- `watchdog.sh`：心跳超时（guard 45s / ws-watch 30s）→ `systemctl restart`。
-- `systemd/`：`claude-guard.service`、`claude-guard-watchdog.service/.timer` 模板（`@INSTALL_DIR@` 由安装脚本替换）。
-- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/failThreshold/okThreshold/traceTimeoutSec/exitEndpointIp/exitEndpointPort/pollSec`。
+### 安装与文件
 
 ```bash
 cp scripts/guard/guardian.config.example.json /opt/claude-env-client/guardian.config.json
 # 填好 secret、exitEndpointIp/exitEndpointPort（节点实际 IP:端口）
-sudo bash scripts/guard/install-guard.sh
+sudo bash scripts/guard/install-guard.sh      # 安装 claude-guard.service（ExecStart: cec-linux watch）+ watchdog timer
+cec watch --once                               # 只读体检
+sudo cec watch --dry                           # 前台试跑，只记录
 ```
 
-> `exitEndpointIp`/`exitEndpointPort` 留空时封锁为整机兜底（只放行回环），fail-closed 的预期代价；填上则额外放行出口端点。`claude-ws-watch.mjs`（事件守护）不在本包内，沿用仓库 `01-scripts/` 版本，systemd 单元按指导文档 §6.5 自行添加即可。
+- `cec_linux/watcher.py`：事件驱动守护（proc connector / rtnetlink / mihomo WebSocket / nft 封锁 / 状态机）。
+- `guard.sh` + `block.sh`：旧轮询兜底实现（`pollSec` 轮询），仅在不想用事件守护时手动运行；`block.sh` 也可被外部事件脚本调用。
+- `watchdog.sh`：心跳（`logs/claude-guard.heartbeat`，守护每 2s 刷新）超过 `watchdogGuardSec`（45s）→ `systemctl restart claude-guard`。
+- `systemd/`：`claude-guard.service`（事件守护）、`claude-guard-watchdog.service/.timer`（模板 `@INSTALL_DIR@` 由安装脚本替换）。
+- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/failThreshold/okThreshold/traceTimeoutSec/traceMinIntervalSec/dialFailWindowSec/dialFailThreshold/wsDeadSec/wsReconnectSec/blockedRecheckSec/reconcileSec/exitEndpointIp/exitEndpointPort`（`pollSec` 仅旧轮询脚本使用）。
+
+> `exitEndpointIp`/`exitEndpointPort` 留空时封锁为整机兜底（只放行回环），fail-closed 的预期代价；填上则额外放行出口端点（SSH 等需要时也靠它）。proc connector 需要 root（`CAP_NET_ADMIN`）与内核 `CONFIG_PROC_EVENTS`（Ubuntu/Debian 通用内核默认开启）；不可用时自动退回对账扫描并在日志说明。
 
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 17 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine
+python3 -m unittest discover -s tests -v   # 54 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
 ```
 
 ## Linux 与 Windows 版的差异（有意为之）
