@@ -64,7 +64,7 @@ guard_descendants() {
 #      （Agentero 是 Tauri 应用：WebKit 子进程与 ACP 派生的 claude/codex/opencode 都挂在它下面）
 guard_claude_pids() {
   local procs patterns clients name pat pid comm cmd pids="" roots="" claude_procs client_procs
-  claude_procs="$(guard_cfg claudeProcs claude)"
+  claude_procs="$(guard_cfg claudeProcs claude,claude-desktop)"
   client_procs="$(guard_cfg clientProcs 'agentero,Agentero')"
   patterns="$(guard_cfg claudeCmdPatterns '@anthropic-ai/claude-code,claude-code/cli.js')"
   local IFS=','

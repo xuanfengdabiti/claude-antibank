@@ -13,7 +13,7 @@ SECRET="$(guard_cfg secret "")"
 GROUP="$(guard_cfg group Claude)"
 PROXY_PORT="$(guard_cfg proxyPort 7897)"
 COUNTRY="$(guard_cfg expectCountry GB)"
-CLAUDE_PROC="$(guard_cfg claudeProcs claude)"
+CLAUDE_PROC="$(guard_cfg claudeProcs claude,claude-desktop)"
 CLAUDE_CMD_PATTERNS="$(guard_cfg claudeCmdPatterns '@anthropic-ai/claude-code,claude-code/cli.js')"
 EXIT_IP="$(guard_cfg exitEndpointIp "")"
 EXIT_PORT="$(guard_cfg exitEndpointPort "")"
@@ -36,7 +36,7 @@ if ! mkdir "$LOCKDIR" 2>/dev/null; then
   if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then exit 0; fi
   rm -rf "$LOCKDIR"; mkdir "$LOCKDIR" || exit 0
 fi
-echo $$ > "$LOCKDIR/pid"; trap 'rm -rf "$LOCKDIR"' EXIT
+echo $$ > "$LOCKDIR/pid"; trap 'block_off 2>/dev/null || true; rm -rf "$LOCKDIR"' EXIT INT TERM
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 api() { curl -fsS --max-time "${2:-1}" -H "Authorization: Bearer $SECRET" "http://$CTRL_HOST$1" 2>/dev/null; }
@@ -56,6 +56,17 @@ tun_ok() {
 trace_loc() { curl -fsS --max-time "$TRACE_TIMEOUT" -x "http://127.0.0.1:$PROXY_PORT" https://claude.ai/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p' | tr -d '\r'; }
 
 nft_ruleset() {
+  # 仅阻断已解析的 Anthropic 目的地址，且放行 root（mihomo）与 lo；绝不整机 drop。
+  local ips4 ips6 host ip
+  ips4=""; ips6=""
+  for host in claude.ai anthropic.com claude.com claudeusercontent.com; do
+    for ip in $(getent ahosts "$host" 2>/dev/null | awk '{print $1}' | sort -u); do
+      case "$ip" in
+        *:*) ips6="${ips6:+$ips6, }$ip" ;;
+        *) ips4="${ips4:+$ips4, }$ip" ;;
+      esac
+    done
+  done
   echo "table inet claude_guard {"
   echo "  chain output {"
   echo "    type filter hook output priority 0; policy accept;"
@@ -64,7 +75,9 @@ nft_ruleset() {
     echo "    ip daddr $EXIT_IP tcp dport $EXIT_PORT accept"
     echo "    ip daddr $EXIT_IP udp dport $EXIT_PORT accept"
   fi
-  echo "    counter drop"
+  echo "    meta skuid 0 accept"
+  [ -n "$ips4" ] && echo "    ip daddr { $ips4 } counter drop"
+  [ -n "$ips6" ] && echo "    ip6 daddr { $ips6 } counter drop"
   echo "  }"
   echo "}"
 }

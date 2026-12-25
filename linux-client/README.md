@@ -171,7 +171,7 @@ cec deactivate
 |---|---|---|---|
 | 进程启动/exec/改名 | netlink proc connector（`CN_IDX_PROC`，内核直接推送 `FORK/EXEC/COMM/EXIT`） | 被守护进程（或其进程树成员）一启动就做完整健康校验；不健康**立即**杀进程 + `nft` 封锁 | 毫秒级 |
 | 断网/链路变化 | rtnetlink（`RTMGRP_LINK \| ROUTE \| ADDR`）：非 `lo` 网卡丢 `IFF_RUNNING`、默认路由被删、TUN 消失 | 立即校验；异常立即封锁；链路恢复后校验通过自动解封 | 毫秒级 |
-| Claude 连接链走错 | mihomo WebSocket `/connections`（长连接推送快照） | 被守护进程的连接 `chains` 不含 `group`（如 `Claude`）→ 立即封锁；空 `chains`（Clash 重载瞬态）忽略；被守护进程有连接活动 → 触发 trace 校验 | 毫秒–1s |
+| Claude 连接链走错 | mihomo WebSocket `/connections`（长连接推送快照） | **仅 Anthropic 主机**（`claude.ai`/`anthropic.com`/`claude.com`/`claudeusercontent.com`）的连接 `chains` 不含 `group`（如 `Claude`）→ 立即封锁；非 Anthropic 目标（如 Agentero 访问 github.com 走 PROXY）不构成违规；空 `chains`（Clash 重载瞬态）忽略；被守护进程有连接活动 → 触发 trace 校验 | 毫秒–1s |
 | 节点/出口拨号失败 | mihomo WebSocket `/logs?level=warning` | 含 `dial` + 错误词，且涉及 `group` / `claude.ai` / `anthropic` / 被守护进程名 → 窗口（`dialFailWindowSec`，默认 10s）内累计 `dialFailThreshold`（默认 2）次 → 封锁 | 秒级 |
 | 控制器失联 | WebSocket 断开/关闭 | 断开超过 `wsDeadSec`（默认 3s）且被守护进程在运行（或处于封锁态）→ 封锁；自动重连（`wsReconnectSec`） | 3s |
 
@@ -188,6 +188,7 @@ cec deactivate
 
 - 杀进程按匹配到的 PID（含进程树）`kill -9`，不会误杀其他 node 进程；日志记录 `KILLED guarded pids: ...`。
 - 第三方客户端（Agentero）通过 ACP（stdio）拉起 Claude Code/Codex/OpenCode，**出网主力是被 spawn 的 agent 子进程**；进程树匹配 + Claude Code 规则双保险。
+- 第三方客户端**非 Anthropic 流量**（如 github.com 走 PROXY/DIRECT）不要求走 `Claude` 组，不会被误封。
 - 客户端层：`cec apply --proxy-env` 会写用户级 `HTTP(S)_PROXY`（不用 TUN 时让 CLI/第三方客户端也走 Clash）；用 TUN 时由 Clash 接管。
 
 ### 健康校验（任一不通过即 fail-closed）
@@ -200,10 +201,16 @@ cec deactivate
 | TUN | 未启用（`requireTun=true` 时） |
 | 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 且 `strictNetwork=true` → **立即**封锁（「断网就不能用」的关键） |
 
-- 封锁动作：先 `kill -9` 所有被守护 PID（含进程树），再 `nft` 建 `table inet claude_guard`：只放行 `lo`（与 `exitEndpointIp:exitEndpointPort` 若配置），其余出站 `drop`，写 `logs/claude-guard.state=blocked`。进程改名/重启/换客户端都绕不过内核封锁。
+- 封锁动作（**目的地址级，不是整机断网**）：先 `kill -9` 所有被守护 PID（含进程树），再解析 Anthropic 域名（`getent` + 直连公共 DNS，覆盖 Clash fake-IP 198.18.0.0/15）得到目的地址，在 `table inet claude_guard` 中仅对**非 root 进程 → 这些地址**出站 `drop`；`lo`、root（mihomo/系统）与 `exitEndpointIp:exitEndpointPort` 始终放行。解析不到 Anthropic 地址时**只杀进程、不加 drop 规则**，绝不回退到整机封锁。写 `logs/claude-guard.state=blocked`。
 - 解封：健康校验连续通过 `okThreshold`（默认 2）次后删除 nft 表、`state=open`。封锁态下每 `blockedRecheckSec`（默认 3s）复检一次，恢复即通。
+- **自恢复保障**：
+  - 未「武装」（armed）前不封锁：守护启动后需先有一次健康校验通过才进入强制状态；Clash 未就绪/控制器失联/链路刚断时只记录并 0.5s 重试，**不会**把没网的机器锁死。
+  - 退出即解除：`SIGTERM/SIGINT`、`systemctl stop`、异常崩溃都会在 `finally` 中删除 nft 表并置 `state=open`；启动时也会先清掉上次残留的表/状态（随后若被守护进程在跑且不健康会立即重新武装并封锁）。
+  - root 始终放行，mihomo 能继续拨出口，封锁后可自动恢复。
 - 无被守护进程运行且未封锁时不做任何校验（空闲零开销，不空转）。
 - 调试：`sudo cec watch --dry`（只记录不杀不封）、`cec watch --once`（只读体检：被守护进程 / 健康 / WebSocket 连通性）。
+- **一键恢复网络**：`bash scripts/guard/unblock-network.sh`（或桌面「恢复网络配置」）先停/禁用守护与 watchdog、删除 `claude_guard` 表、置 `state=open`，再按最近快照恢复网络配置。见下「网络备份与恢复」。
+- **安全启停（带备份/回滚）**：`bash scripts/guard/guard-control.sh start|stop|status`。`start` 先跑只读体检，Clash/网络未就绪就拒绝启动；启动前备份网络，启动失败自动回滚到未启用状态；`stop` 前也备份并清掉 `claude_guard` 表。
 
 ### 安装与文件
 
@@ -221,12 +228,28 @@ sudo cec watch --dry                           # 前台试跑，只记录
 - `systemd/`：`claude-guard.service`（事件守护）、`claude-guard-watchdog.service/.timer`（模板 `@INSTALL_DIR@` 由安装脚本替换）。
 - `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/failThreshold/okThreshold/traceTimeoutSec/traceMinIntervalSec/dialFailWindowSec/dialFailThreshold/wsDeadSec/wsReconnectSec/blockedRecheckSec/reconcileSec/exitEndpointIp/exitEndpointPort`（`pollSec` 仅旧轮询脚本使用）。
 
-> `exitEndpointIp`/`exitEndpointPort` 留空时封锁为整机兜底（只放行回环），fail-closed 的预期代价；填上则额外放行出口端点（SSH 等需要时也靠它）。proc connector 需要 root（`CAP_NET_ADMIN`）与内核 `CONFIG_PROC_EVENTS`（Ubuntu/Debian 通用内核默认开启）；不可用时自动退回对账扫描并在日志说明。
+> 封锁是**目的地址级**的（见上）；`exitEndpointIp/exitEndpointPort` 留空时仍放行 root 与 `lo`，不会断掉整机。proc connector 需要 root（`CAP_NET_ADMIN`）与内核 `CONFIG_PROC_EVENTS`（Ubuntu/Debian 通用内核默认开启）；不可用时自动退回对账扫描并在日志说明。
+
+### 网络备份与恢复（每次变更都可回滚）
+
+所有会动系统网络的改动都先留快照再动手，恢复本身也先存一份「恢复前快照」：
+
+```bash
+# 备份当前正常网络（一次一份，latest 指向最近）
+bash scripts/guard/backup-network.sh
+# 一键恢复（先停守护/删 claude_guard，再按快照恢复；--full 一并恢复 DNS/NetworkManager/sysctl）
+bash scripts/guard/unblock-network.sh            # 也可用桌面「恢复网络配置」
+bash scripts/guard/unblock-network.sh --full
+```
+
+- 快照位置：`~/.local/share/claude-net-backup/<时间戳>/`（`latest` 软链），含 nft/iptables、ip addr/route/rule、netplan、NetworkManager、resolved、hosts、IPv6 sysctl、代理环境文件。
+- 恢复前自动生成 `pre-restore-<时间戳>/` 快照，任何时候都能用 `--restore-snapshot <目录>` 回到那一步。
+- 桌面快捷方式：`~/Desktop/恢复网络配置.desktop`（点一下即恢复，弹出授权框）；`卸载守护` 用 `bash scripts/guard/uninstall-guard.sh`（同样先删表、放行网络）。
 
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 55 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
+python3 -m unittest discover -s tests -v   # 63 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
 ```
 
 ## Linux 与 Windows 版的差异（有意为之）

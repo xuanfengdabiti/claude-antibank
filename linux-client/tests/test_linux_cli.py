@@ -328,7 +328,7 @@ class GuardConfigTests(unittest.TestCase):
     def test_example_config_loads(self) -> None:
         example = json.loads((ROOT / "scripts" / "guard" / "guardian.config.example.json").read_text(encoding="utf-8"))
         cfg = watcher.GuardConfig.from_dict(example)
-        self.assertEqual(cfg.claude_procs, ["claude"])
+        self.assertEqual(cfg.claude_procs, ["claude", "claude-desktop"])
         self.assertEqual(cfg.client_procs, ["agentero", "Agentero"])
         self.assertEqual(cfg.claude_cmd_patterns, ["@anthropic-ai/claude-code", "claude-code/cli.js"])
         self.assertTrue(cfg.strict_network)
@@ -565,7 +565,21 @@ class MihomoPayloadTests(unittest.TestCase):
         other = {"connections": [{"metadata": {"process": "firefox"}, "chains": ["DIRECT"]}]}
         self.assertEqual(watcher.check_connections(other, self.cfg), (False, [], False))
         agentero = {"connections": [{"metadata": {"process": "agentero"}, "chains": ["DIRECT"]}]}
-        self.assertTrue(watcher.check_connections(agentero, self.cfg)[0])
+        # A third-party client's non-Anthropic traffic is legitimate: it must
+        # not trigger a Claude-group chain violation (the 2026-12-25 outage).
+        self.assertEqual(watcher.check_connections(agentero, self.cfg), (False, [], False))
+        agentero_claude = {
+            "connections": [
+                {"metadata": {"process": "agentero", "host": "api.anthropic.com"}, "chains": ["PROXY"]}
+            ]
+        }
+        self.assertTrue(watcher.check_connections(agentero_claude, self.cfg)[0])
+        claude_github = {
+            "connections": [{"metadata": {"process": "claude", "host": "github.com"}, "chains": ["PROXY"]}]
+        }
+        violation, _details, activity = watcher.check_connections(claude_github, self.cfg)
+        self.assertFalse(violation)
+        self.assertTrue(activity)
 
     def test_dial_failure(self) -> None:
         self.assertTrue(watcher.is_dial_failure(
@@ -586,8 +600,11 @@ class NftRulesetTests(unittest.TestCase):
         text = watcher.nft_ruleset_text(watcher.GuardConfig())
         self.assertIn("table inet claude_guard", text)
         self.assertIn('oifname "lo" accept', text)
-        self.assertIn("counter drop", text)
+        self.assertIn("meta skuid 0 accept", text)
         self.assertNotIn("daddr", text)
+        # Never fall back to a whole-machine drop: with no resolved Anthropic
+        # destination there is no drop rule at all (the kill still applies).
+        self.assertNotIn("counter drop", text)
 
     def test_exit_endpoint_allow(self) -> None:
         text = watcher.nft_ruleset_text(watcher.GuardConfig(exit_ip="203.0.113.10", exit_port=443))
@@ -595,6 +612,21 @@ class NftRulesetTests(unittest.TestCase):
         self.assertIn("ip daddr 203.0.113.10 udp dport 443 accept", text)
         v6 = watcher.nft_ruleset_text(watcher.GuardConfig(exit_ip="2001:db8::1", exit_port=443))
         self.assertIn("ip6 daddr 2001:db8::1 tcp dport 443 accept", v6)
+
+    def test_destination_only_blocks(self) -> None:
+        text = watcher.nft_ruleset_text(watcher.GuardConfig(), ["203.0.113.10", "2001:db8::1"])
+        self.assertIn("ip daddr { 203.0.113.10 } counter drop", text)
+        self.assertIn("ip6 daddr { 2001:db8::1 } counter drop", text)
+        # root (mihomo) and loopback stay allowed so recovery is possible
+        self.assertIn("meta skuid 0 accept", text)
+        self.assertIn('oifname "lo" accept', text)
+
+    def test_usable_ip_keeps_fakeip(self) -> None:
+        self.assertTrue(watcher._usable_ip("198.18.0.6"))
+        self.assertFalse(watcher._usable_ip("127.0.0.1"))
+        self.assertFalse(watcher._usable_ip("172.23.1.1"))
+        self.assertFalse(watcher._usable_ip("::1"))
+        self.assertTrue(watcher._usable_ip("160.79.104.10"))
 
 
 class FakeChecker:
@@ -633,6 +665,8 @@ class WatcherStateMachineTests(LinuxCliTestCase):
         obj = watcher.Watcher(
             cfg, root, checker=checker, actions=actions, clock=lambda: self.now, scan=lambda: dict(guarded)
         )
+        # Most tests exercise an armed guard (it has verified health at least once).
+        obj.armed = True
         return obj, checker, actions
 
     def test_activation_healthy_keeps_open(self) -> None:
@@ -727,6 +761,60 @@ class WatcherStateMachineTests(LinuxCliTestCase):
         self.assertEqual(checker.calls, 0)
         self.assertFalse(obj.on_network_events([("route", 0, 1)]))
         self.assertEqual(actions.state(), "open")
+
+    def test_unarmed_guard_never_blocks_on_startup(self) -> None:
+        # Clash/controller not up yet when the service starts: stay open.
+        obj, _checker, actions = self._make(
+            watcher.CheckResult(False, "controller unreachable", hard=True), running=True
+        )
+        obj.armed = False
+        self.assertEqual(obj.evaluate("startup"), "failed")
+        self.assertEqual(actions.state(), "open")
+        self.assertIsNotNone(obj.retry_at)
+        # Another hard failure still does not block while unarmed.
+        self.now += 1.0
+        self.assertEqual(obj.evaluate("retry"), "failed")
+        self.assertEqual(actions.state(), "open")
+
+    def test_unarmed_guard_does_not_block_on_ws_dead_or_link_down(self) -> None:
+        obj, _checker, actions = self._make(
+            watcher.CheckResult(False, "controller unreachable", hard=True), running=True
+        )
+        obj.armed = False
+        obj.ws_connected = False
+        obj.ws_lost_at = 100.0
+        self.now = 120.0
+        obj.check_ws_deadline()
+        self.assertEqual(actions.state(), "open")
+        obj.on_network_events([("link", 3, 0)])
+        self.assertEqual(actions.state(), "open")
+
+    def test_unarmed_armed_by_first_healthy_check(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        obj.armed = False
+        self.assertEqual(obj.evaluate("startup"), "healthy")
+        self.assertTrue(obj.armed)
+        self.assertEqual(actions.state(), "open")
+
+    def test_cleanup_on_exit_unblocks(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        actions.block("test")
+        self.assertEqual(actions.state(), "blocked")
+        actions.cleanup_on_exit()
+        self.assertEqual(actions.state(), "open")
+
+    def test_reset_on_start_clears_stale_block(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        actions.block("test")
+        actions.reset_on_start()
+        self.assertEqual(actions.state(), "open")
+
+    def test_cleanup_on_exit_skips_when_dry(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        actions.dry = True
+        actions.block("test")
+        actions.cleanup_on_exit()
+        self.assertEqual(actions.state(), "open")  # dry block wrote nothing
 
 
 if __name__ == "__main__":

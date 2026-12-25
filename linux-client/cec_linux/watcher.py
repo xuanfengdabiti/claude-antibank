@@ -28,6 +28,7 @@ from __future__ import annotations
 import base64
 import errno
 import http.client
+import ipaddress
 import json
 import os
 import selectors
@@ -122,7 +123,7 @@ class GuardConfig:
     group: str = "Claude"
     proxy_port: int = 7897
     expect_country: str = "GB"
-    claude_procs: list[str] = field(default_factory=lambda: ["claude"])
+    claude_procs: list[str] = field(default_factory=lambda: ["claude", "claude-desktop"])
     claude_cmd_patterns: list[str] = field(default_factory=lambda: ["@anthropic-ai/claude-code", "claude-code/cli.js"])
     client_procs: list[str] = field(default_factory=lambda: ["agentero", "Agentero"])
     strict_network: bool = True
@@ -154,7 +155,7 @@ class GuardConfig:
             group=str(raw.get("group") or cls.group),
             proxy_port=int(raw.get("proxyPort") or cls.proxy_port),
             expect_country=str(raw.get("expectCountry") or cls.expect_country).upper(),
-            claude_procs=_as_list(raw.get("claudeProcs") or raw.get("claudeProc"), ["claude"]),
+            claude_procs=_as_list(raw.get("claudeProcs") or raw.get("claudeProc"), ["claude", "claude-desktop"]),
             claude_cmd_patterns=_as_list(
                 raw.get("claudeCmdPatterns"),
                 ["@anthropic-ai/claude-code", "claude-code/cli.js"],
@@ -822,11 +823,145 @@ def is_guarded_meta(meta: dict[str, Any], cfg: GuardConfig) -> bool:
     return False
 
 
+def is_anthropic_host(host: Any) -> bool:
+    """True for Anthropic-owned hostnames (and their subdomains)."""
+    value = str(host or "").strip().lower().rstrip(".")
+    if not value:
+        return False
+    return any(value == suffix or value.endswith("." + suffix) for suffix in ANTHROPIC_HOSTS)
+
+
+def is_claude_meta(meta: dict[str, Any], cfg: GuardConfig) -> bool:
+    """True when the connection belongs to a Claude process (not a client tree)."""
+    names = {str(item).lower() for item in cfg.claude_procs}
+    name = str(meta.get("process") or "").lower()
+    path = str(meta.get("processPath") or "").replace("\\", "/").lower()
+    base = os.path.basename(path)
+    if name in names or (base and base in names):
+        return True
+    return any(str(pattern).lower() in path for pattern in cfg.claude_cmd_patterns if pattern)
+
+
+def _dns_ips(host: str, server: str, timeout: float = 1.0) -> list[str]:
+    """Resolve A/AAAA for host directly against a DNS server (no stub/fake-IP)."""
+    def build(qname: str, qtype: int) -> bytes:
+        header = struct.pack(">HHHHHH", 0x5A17, 0x0100, 1, 0, 0, 0)
+        body = b"".join(bytes([len(label)]) + label.encode("ascii") for label in qname.rstrip(".").split("."))
+        return header + body + b"\x00" + struct.pack(">HH", qtype, 1)
+
+    def parse(data: bytes) -> list[str]:
+        if len(data) < 12:
+            return []
+        qdcount, ancount = struct.unpack(">HH", data[4:8])
+        offset = 12
+
+        def skip_name(pos: int) -> int:
+            while pos < len(data):
+                length = data[pos]
+                if length == 0:
+                    return pos + 1
+                if length & 0xC0 == 0xC0:
+                    return pos + 2
+                pos += 1 + length
+            return pos
+
+        for _ in range(qdcount):
+            offset = skip_name(offset) + 4
+        found: list[str] = []
+        for _ in range(ancount):
+            if offset >= len(data):
+                break
+            offset = skip_name(offset)
+            if offset + 10 > len(data):
+                break
+            rtype, _rclass, _ttl, rdlength = struct.unpack(">HHIH", data[offset:offset + 10])
+            offset += 10
+            raw = data[offset:offset + rdlength]
+            offset += rdlength
+            if rtype == 1 and len(raw) == 4:
+                found.append(socket.inet_ntop(socket.AF_INET, raw))
+            elif rtype == 28 and len(raw) == 16:
+                found.append(socket.inet_ntop(socket.AF_INET6, raw))
+        return found
+
+    family = socket.AF_INET6 if ":" in server else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    results: list[str] = []
+    try:
+        for qtype in (1, 28):
+            sock.sendto(build(host, qtype), (server, 53))
+            try:
+                data, _ = sock.recvfrom(4096)
+            except (socket.timeout, OSError):
+                continue
+            results.extend(parse(data))
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return results
+
+
+def _usable_ip(token: str) -> bool:
+    token = token.strip().strip("[]")
+    if not token or "%" in token:
+        return False
+    try:
+        parsed = ipaddress.ip_address(token)
+    except ValueError:
+        return False
+    if parsed.is_loopback or parsed.is_unspecified or parsed.is_multicast or parsed.is_link_local:
+        return False
+    if parsed.is_global:
+        return True
+    # Clash TUN fake-IP pool: the kernel sees these as the destination.
+    return isinstance(parsed, ipaddress.IPv4Address) and parsed in ipaddress.ip_network("198.18.0.0/15")
+
+
+def resolve_anthropic_ips(timeout: float = 1.5) -> list[str]:
+    """Resolve Anthropic hostnames for the destination-only block ruleset.
+
+    Uses the platform resolver (covers Clash fake-IP under TUN) and direct
+    public DNS (covers the real addresses when TUN is off).  Failure is
+    non-fatal: the guard still kills guarded processes; it never falls back
+    to a whole-machine drop.
+    """
+    found: set[str] = set()
+    for host in ANTHROPIC_HOSTS:
+        try:
+            result = subprocess.run(
+                ["getent", "ahosts", host],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None:
+            for line in (result.stdout or "").splitlines():
+                token = line.split()[0] if line.split() else ""
+                if _usable_ip(token):
+                    found.add(token.strip("[]"))
+        for server in ("1.1.1.1", "223.5.5.5", "8.8.8.8"):
+            for token in _dns_ips(host, server, timeout=min(timeout, 1.0)):
+                if _usable_ip(token):
+                    found.add(token.strip("[]"))
+    return sorted(found, key=lambda ip: (":" in ip, ip))
+
+
 def check_connections(payload: dict[str, Any], cfg: GuardConfig) -> tuple[bool, list[str], bool]:
     """Inspect a /connections snapshot.
 
     Returns (violation, details, guarded_activity).
     Empty chains snapshots are ignored (Clash reload transient).
+
+    Only Anthropic traffic is checked: a third-party client (clientProcs) may
+    legitimately reach github.com through PROXY/DIRECT without the Claude
+    group, and must not trigger a block.  Non-Anthropic connections from a
+    Claude process still count as activity (so the exit is re-verified), but
+    are never a chain violation by themselves.
     """
     violation = False
     activity = False
@@ -843,11 +978,15 @@ def check_connections(payload: dict[str, Any], cfg: GuardConfig) -> tuple[bool, 
         chains = [str(item) for item in (connection.get("chains") or [])]
         if not chains:
             continue
+        host = meta.get("host") or meta.get("destinationIP") or ""
+        anthropic = is_anthropic_host(host)
+        claude_proc = is_claude_meta(meta, cfg)
+        if not anthropic and not claude_proc:
+            continue
         activity = True
-        if cfg.group not in chains:
+        if anthropic and cfg.group not in chains:
             violation = True
-            host = meta.get("host") or meta.get("destinationIP") or "?"
-            details.append(f"{meta.get('process')}->{host} chains={chains}")
+            details.append(f"{meta.get('process')}->{host or '?'} chains={chains}")
     return violation, details[:5], activity
 
 
@@ -878,7 +1017,17 @@ def is_ws_log_failure(entry: dict[str, Any], cfg: GuardConfig) -> bool:
 # ------------------------------------------------------------------- actions
 
 
-def nft_ruleset_text(cfg: GuardConfig) -> str:
+def nft_ruleset_text(cfg: GuardConfig, blocked_ips: list[str] | tuple[str, ...] | None = None) -> str:
+    """Build the block ruleset.
+
+    The block is destination-only: traffic to resolved Anthropic addresses
+    from non-root processes is dropped, everything else (including the
+    user's browser and system traffic) keeps working.  Root is always allowed
+    so mihomo can still dial the exit and the guard can verify recovery.
+    """
+    ips = [str(ip).strip() for ip in (blocked_ips or []) if str(ip).strip()]
+    v4 = sorted({ip for ip in ips if ":" not in ip})
+    v6 = sorted({ip for ip in ips if ":" in ip})
     lines = [
         "table inet claude_guard {",
         "  chain output {",
@@ -889,7 +1038,14 @@ def nft_ruleset_text(cfg: GuardConfig) -> str:
         addr = "ip6 daddr" if ":" in cfg.exit_ip else "ip daddr"
         lines.append(f"    {addr} {cfg.exit_ip} tcp dport {cfg.exit_port} accept")
         lines.append(f"    {addr} {cfg.exit_ip} udp dport {cfg.exit_port} accept")
-    lines += ["    counter drop", "  }", "}"]
+    lines.append("    meta skuid 0 accept")
+    if v4:
+        lines.append("    ip daddr { " + ", ".join(v4) + " } counter drop")
+    if v6:
+        lines.append("    ip6 daddr { " + ", ".join(v6) + " } counter drop")
+    if not v4 and not v6:
+        lines.append("    # no Anthropic addresses resolved; process kill only (no whole-machine drop)")
+    lines += ["  }", "}"]
     return "\n".join(lines) + "\n"
 
 
@@ -983,9 +1139,12 @@ class GuardActions:
         killed = self.kill_guarded()
         if killed:
             self.log("KILLED guarded pids: " + " ".join(str(pid) for pid in killed))
-        self._nft_apply(nft_ruleset_text(self.cfg))
+        ips = resolve_anthropic_ips()
+        if not ips:
+            self.log("WARN: could not resolve Anthropic addresses; block is process-kill only (no whole-machine drop)")
+        self._nft_apply(nft_ruleset_text(self.cfg, ips))
         self.write_state("blocked")
-        self.log(f"BLOCKED: {reason}")
+        self.log(f"BLOCKED: {reason} [dest-only drop ips={','.join(ips) or 'none'}]")
 
     def unblock(self) -> None:
         if self.dry:
@@ -994,6 +1153,31 @@ class GuardActions:
         self._nft_delete()
         self.write_state("open")
         self.log("UNBLOCKED")
+
+    def reset_on_start(self) -> None:
+        """Fresh service start: never inherit a stale blocked state/table.
+
+        A previous crash or force-stop may have left the nft table and
+        state=blocked behind; the network must not stay locked after the
+        guard (re)starts.  evaluate("startup") immediately re-arms if a
+        guarded process is running and unhealthy.
+        """
+        if self.dry:
+            self.log("DRY-RUN would reset stale block state")
+            return
+        self._nft_delete()
+        self.write_state("open")
+        self.log("STARTUP: cleared any stale claude_guard nft table; state=open")
+
+    def cleanup_on_exit(self) -> None:
+        """Always remove our nft table on stop/exception (fail-open on exit)."""
+        if self.dry:
+            return
+        if self.state() == "blocked":
+            self.unblock()
+        else:
+            self._nft_delete()
+        self.log("EXIT: claude_guard nft table removed (network restored)")
 
 
 # ------------------------------------------------------------------- watcher
@@ -1026,6 +1210,9 @@ class Watcher:
         self.ws_connected = False
         self.ws_lost_at = self.clock()
         self.ws_blocked = False
+        # Not armed until the first successful health check.  Starting the
+        # guard while Clash is still down must never lock the network.
+        self.armed = False
         self.retry_at: float | None = None
         self.last_activation_eval = 0.0
 
@@ -1049,12 +1236,26 @@ class Watcher:
         """
         running = self.running()
         state = self.actions.state()
+        if not self.armed and state != "blocked" and not running:
+            # Probe until the first healthy check: this is the only time we
+            # check while idle, so the guard can arm as soon as Clash is up.
+            result = self.checker.check()
+            if result.ok:
+                self.armed = True
+                self.fail_times.clear()
+                self.retry_at = None
+                self.actions.log(f"armed after healthy check ({trigger})")
+                return "healthy"
+            self.actions.log(f"not armed yet ({trigger}: {result.problem}); waiting for Clash")
+            self._schedule_retry(0.5)
+            return "failed"
         if not running and state != "blocked":
             self.ok_count = 0
             self.fail_times.clear()
             return "idle"
         result = self.checker.check()
         if result.ok:
+            self.armed = True
             self.fail_times.clear()
             self.retry_at = None
             self.ok_count += 1
@@ -1063,6 +1264,11 @@ class Watcher:
                 self.ok_count = 0
             return "healthy"
         self.ok_count = 0
+        if not self.armed and state != "blocked":
+            # Waiting for Clash to become healthy; do not enforce yet.
+            self.actions.log(f"not armed yet ({trigger}: {result.problem}); waiting for a healthy check")
+            self._schedule_retry(0.4 if quick_retry else 0.5)
+            return "failed"
         now = self.clock()
         if result.hard:
             self.fail_times.clear()
@@ -1092,6 +1298,9 @@ class Watcher:
     def on_connections(self, payload: dict[str, Any]) -> str:
         violation, details, activity = check_connections(payload, self.cfg)
         if violation:
+            # A confirmed chain violation is strong evidence; allow it to
+            # arm/enforce even if a health check has not succeeded yet.
+            self.armed = True
             self.actions.block("connection chain missing group: " + "; ".join(details))
             return "blocked"
         if activity:
@@ -1111,6 +1320,10 @@ class Watcher:
         self.actions.log(f"dial failure {len(self.dial_times)}/{self.cfg.dial_fail_threshold} in {window:.0f}s: {payload}")
         if len(self.dial_times) >= self.cfg.dial_fail_threshold:
             self.dial_times.clear()
+            if not self.armed and self.actions.state() != "blocked":
+                self.actions.log("not armed yet (dial failures while Clash is starting); not blocking")
+                self._schedule_retry(0.5)
+                return "failed"
             self.actions.block(f"dial failures x{self.cfg.dial_fail_threshold}: {payload}")
             return "blocked"
         return "failed"
@@ -1128,6 +1341,10 @@ class Watcher:
         if self.ws_connected or self.ws_blocked:
             return
         if self.clock() - self.ws_lost_at < self.cfg.ws_dead_sec:
+            return
+        if not self.armed and self.actions.state() != "blocked":
+            self.actions.log("not armed yet (controller ws not up); not blocking")
+            self._schedule_retry(0.5)
             return
         running = self.running()
         if running or self.actions.state() == "blocked":
@@ -1153,6 +1370,10 @@ class Watcher:
                 changed = True
         if down:
             self.actions.log("event network down (link lost / default route removed)")
+            if not self.armed and self.actions.state() != "blocked":
+                self.actions.log("not armed yet; not blocking on network down")
+                self._schedule_retry(0.5)
+                return False
             self.evaluate("network down", quick_retry=False)
             return False
         return changed
@@ -1312,6 +1533,7 @@ class EventLoop:
         )
         self._open_netlink()
         self.watcher.ws_lost_at = watcher.clock()
+        watcher.actions.reset_on_start()
         watcher.evaluate("startup", quick_retry=False)
         next_ws = 0.0
         reconcile_sec = cfg.reconcile_sec if self.proc_ok else min(cfg.reconcile_sec, 2.0)
@@ -1320,61 +1542,69 @@ class EventLoop:
         next_heartbeat = watcher.clock() + 2.0
         next_ws_dead_check = watcher.clock() + cfg.ws_dead_sec
 
-        while not self.stop:
-            now = watcher.clock()
-            deadlines = [next_reconcile, next_heartbeat, next_ws_dead_check]
-            if watcher.actions.state() == "blocked":
-                deadlines.append(next_recheck)
-            if watcher.retry_at is not None:
-                deadlines.append(watcher.retry_at)
-            if self.ws_conn is None or self.ws_logs is None:
-                deadlines.append(next_ws)
-            timeout = max(0.0, min(deadlines) - now)
-            try:
-                ready = self.sel.select(timeout)
-            except OSError:
-                ready = []
-            for key, _mask in ready:
-                tag = key.data
-                if tag == "proc":
-                    self._handle_proc_events()
-                elif tag == "route":
-                    if self.route_listener is not None:
-                        try:
-                            events = self.route_listener.read()
-                        except OSError:
-                            events = []
-                        if watcher.on_network_events(events):
-                            watcher.retry_at = watcher.clock() + 0.4
-                elif tag == "ws_conn" and self.ws_conn is not None:
-                    self._handle_ws_events("ws_conn", self.ws_conn)
-                elif tag == "ws_logs" and self.ws_logs is not None:
-                    self._handle_ws_events("ws_logs", self.ws_logs)
-
-            now = watcher.clock()
-            if now >= next_heartbeat:
-                watcher.actions.heartbeat()
-                next_heartbeat = now + 2.0
-            if (self.ws_conn is None or self.ws_logs is None) and now >= next_ws:
-                self._connect_ws()
-                next_ws = now + cfg.ws_reconnect_sec
-            if now >= next_ws_dead_check:
-                watcher.check_ws_deadline()
-                next_ws_dead_check = now + 0.5
-            if watcher.retry_at is not None and now >= watcher.retry_at:
-                watcher.retry_at = None
-                watcher.evaluate("retry", quick_retry=False)
-            if now >= next_reconcile:
-                watcher.evaluate("reconcile", quick_retry=False)
-                next_reconcile = now + reconcile_sec
-            if now >= next_recheck:
+        try:
+            while not self.stop:
+                now = watcher.clock()
+                deadlines = [next_reconcile, next_heartbeat, next_ws_dead_check]
                 if watcher.actions.state() == "blocked":
-                    watcher.evaluate("recovery check", quick_retry=False)
-                next_recheck = now + cfg.blocked_recheck_sec
+                    deadlines.append(next_recheck)
+                if watcher.retry_at is not None:
+                    deadlines.append(watcher.retry_at)
+                if self.ws_conn is None or self.ws_logs is None:
+                    deadlines.append(next_ws)
+                timeout = max(0.0, min(deadlines) - now)
+                try:
+                    ready = self.sel.select(timeout)
+                except OSError:
+                    ready = []
+                for key, _mask in ready:
+                    tag = key.data
+                    if tag == "proc":
+                        self._handle_proc_events()
+                    elif tag == "route":
+                        if self.route_listener is not None:
+                            try:
+                                events = self.route_listener.read()
+                            except OSError:
+                                events = []
+                            if watcher.on_network_events(events):
+                                watcher.retry_at = watcher.clock() + 0.4
+                    elif tag == "ws_conn" and self.ws_conn is not None:
+                        self._handle_ws_events("ws_conn", self.ws_conn)
+                    elif tag == "ws_logs" and self.ws_logs is not None:
+                        self._handle_ws_events("ws_logs", self.ws_logs)
 
-        watcher.actions.log("watch stopped")
-        self.close()
-        return 0
+                now = watcher.clock()
+                if now >= next_heartbeat:
+                    watcher.actions.heartbeat()
+                    next_heartbeat = now + 2.0
+                if (self.ws_conn is None or self.ws_logs is None) and now >= next_ws:
+                    self._connect_ws()
+                    next_ws = now + cfg.ws_reconnect_sec
+                if now >= next_ws_dead_check:
+                    watcher.check_ws_deadline()
+                    next_ws_dead_check = now + 0.5
+                if watcher.retry_at is not None and now >= watcher.retry_at:
+                    watcher.retry_at = None
+                    watcher.evaluate("retry", quick_retry=False)
+                if now >= next_reconcile:
+                    watcher.evaluate("reconcile", quick_retry=False)
+                    next_reconcile = now + reconcile_sec
+                if now >= next_recheck:
+                    if watcher.actions.state() == "blocked":
+                        watcher.evaluate("recovery check", quick_retry=False)
+                    next_recheck = now + cfg.blocked_recheck_sec
+
+            watcher.actions.log("watch stopped")
+            return 0
+        except Exception:
+            watcher.actions.log("watch crashed; cleaning up nft block before exit")
+            raise
+        finally:
+            # Fail-open for the user: stopping the guard (signal, systemctl
+            # stop, crash) must never leave the network blocked.
+            watcher.actions.cleanup_on_exit()
+            self.close()
 
     def close(self) -> None:
         for ws in (self.ws_conn, self.ws_logs):
