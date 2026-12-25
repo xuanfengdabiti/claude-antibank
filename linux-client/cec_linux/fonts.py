@@ -28,10 +28,23 @@ SOURCE_PATTERNS = [
 ]
 
 FONTCONF_NAME = "60-claude-env-client.conf"
+CJK_RANGES = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x2FA1F))
+CLONE_DIR_NAMES = ("ClaudeEnvClient", "ClaudeEnvClient-user")
+CLONE_DIR_NAME = "ClaudeEnvClient-user"
+_DISCOVER_CACHE: dict[tuple[Any, ...], list[tuple[Path, str]]] = {}
 
 
 def font_root() -> Path:
     return sysroot() / "usr" / "share" / "fonts"
+
+
+def font_roots() -> list[Path]:
+    """Include system fonts and per-user fonts installed by package managers."""
+    roots = [font_root()]
+    user_fonts = user_home() / ".local" / "share" / "fonts"
+    if user_fonts != roots[0] and user_fonts.exists():
+        roots.append(user_fonts)
+    return roots
 
 
 def _font_tools():
@@ -51,19 +64,95 @@ def _sha256(path: Path) -> str:
 
 
 def discover_sources() -> list[tuple[Path, str]]:
-    base = font_root()
-    if not base.exists():
-        return []
+    roots = font_roots()
+    signature = tuple(
+        (str(root), root.exists(), root.stat().st_mtime_ns if root.exists() else 0)
+        for root in roots
+    )
+    cached = _DISCOVER_CACHE.get(signature)
+    if cached is not None:
+        return cached
     found: dict[Path, str] = {}
-    for pattern, family in SOURCE_PATTERNS:
-        for path in sorted(base.glob(pattern)):
-            if not path.is_file():
+    cjk_files = _fc_list_cjk() if str(sysroot()) == "/" else set()
+    for base in roots:
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in (".ttf", ".ttc", ".otf"):
+                continue
+            if any(part in CLONE_DIR_NAMES for part in path.parts):
                 continue
             resolved = path.resolve()
             if resolved in found:
                 continue
-            found[resolved] = family
-    return sorted(found.items(), key=lambda item: str(item[0]))
+            family = _pattern_family(path)
+            if not family and resolved not in cjk_files and not _is_cjk_font(path):
+                continue
+            found[resolved] = family or _family_for_extra(path)
+    result = sorted(found.items(), key=lambda item: str(item[0]))
+    _DISCOVER_CACHE.clear()
+    _DISCOVER_CACHE[signature] = result
+    return result
+
+
+def _fc_list_cjk() -> set[Path]:
+    """Files fontconfig currently tags as Chinese (fast; avoids parsing every font)."""
+    if not which("fc-list"):
+        return set()
+    try:
+        result = run(["fc-list", ":lang=zh", "-f", "%{file}\\n"], timeout=20)
+    except (OSError, Exception):
+        return set()
+    if result.returncode != 0:
+        return set()
+    return {Path(line.strip()).resolve() for line in (result.stdout or "").splitlines() if line.strip()}
+
+
+def _pattern_family(path: Path) -> str:
+    name = path.name
+    for pattern, family in SOURCE_PATTERNS:
+        if Path(name).match(pattern.rsplit("/", 1)[-1]):
+            return family
+    return ""
+
+
+def _family_for_extra(path: Path) -> str:
+    name = path.name.lower()
+    if any(word in name for word in ("song", "sun", "ming", "serif", "kai")):
+        return "CEC Serif"
+    return "CEC Sans"
+
+
+def _is_cjk_font(path: Path) -> bool:
+    try:
+        TTFont, TTCollection = _font_tools()
+    except RuntimeError:
+        return False
+    collection = None
+    try:
+        if path.suffix.lower() == ".ttc":
+            collection = TTCollection(str(path), lazy=True)
+            fonts = collection.fonts[:1]
+        else:
+            fonts = [TTFont(str(path), lazy=True)]
+        for font in fonts:
+            cmap = font.getBestCmap() or {}
+            if any(any(start <= cp <= end for start, end in CJK_RANGES) for cp in cmap):
+                return True
+        return False
+    except Exception:
+        return False
+    finally:
+        for font in locals().get("fonts", []):
+            try:
+                font.close()
+            except Exception:
+                pass
+        if collection is not None:
+            try:
+                collection.close()
+            except Exception:
+                pass
 
 
 def _safe_postscript(value: str) -> str:
@@ -166,10 +255,22 @@ def _fc_cache() -> None:
 class FontManager:
     def __init__(self, home: Path | None = None) -> None:
         self.home = home or user_home()
-        self.font_dir = self.home / ".local" / "share" / "fonts" / "ClaudeEnvClient"
+        self.font_dir = self.home / ".local" / "share" / "fonts" / CLONE_DIR_NAME
 
     def destination(self, source: Path) -> Path:
-        return self.font_dir / ("cec_" + source.name.lower())
+        base = "cec_" + source.name.lower()
+        # Two copies of the same font in different directories (e.g. ~/.local/share/fonts
+        # and a package-managed subdirectory) must not overwrite each other.
+        same_name = [
+            path for path, _family in discover_sources()
+            if path.name.lower() == source.name.lower()
+        ]
+        if len(same_name) > 1 and source in same_name:
+            # Keep the family prefix stable ("CEC_") so a re-run maps to the same
+            # destination for the same source even if system fonts change.
+            digest = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:8]
+            base = f"CEC_{digest}_{source.name.lower()}"
+        return self.font_dir / base
 
     def install_all(self) -> dict[str, Any]:
         sources = discover_sources()

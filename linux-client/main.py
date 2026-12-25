@@ -91,12 +91,13 @@ def ensure_root(argv: list[str]) -> None:
 # ------------------------------------------------------------------ helpers
 
 def options_from_args(args: argparse.Namespace) -> dict[str, bool]:
+    full = bool(getattr(args, "full", False))
     return {
         "system": not getattr(args, "no_system", False),
-        "ipv6": bool(getattr(args, "ipv6", False)),
-        "proxyenv": bool(getattr(args, "proxy_env", False)),
+        "ipv6": full or bool(getattr(args, "ipv6", False)),
+        "proxyenv": full or bool(getattr(args, "proxy_env", False)),
         "fonts": not getattr(args, "no_fonts", False),
-        "fontconfig": bool(getattr(args, "hide_fonts", False)),
+        "fontconfig": full or bool(getattr(args, "hide_fonts", False)),
         "chrome": not getattr(args, "no_chrome", False),
         "firefox": not getattr(args, "no_firefox", False),
     }
@@ -426,6 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS, help="输出调试日志到终端（同时写入日志文件）")
 
     def add_plan_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--full", action="store_true", help="Linux 一键完整配置：包含 --ipv6、--hide-fonts、--proxy-env")
         p.add_argument("--country", default="AUTO", choices=["AUTO", "GB", "US"], help="目标地区，默认跟随 Clash 出口")
         p.add_argument("--timezone", default="", help="美国出口必填的 IANA 时区，例如 " + "、".join(us_timezone_choices()[:3]))
         p.add_argument("--no-system", action="store_true", help="不修改时区与系统语言")

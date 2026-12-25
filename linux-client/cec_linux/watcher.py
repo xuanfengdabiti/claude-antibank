@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import errno
+import http.client
 import json
 import os
 import selectors
@@ -42,6 +43,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from cec_linux.config import bundle_root
+from cec_linux.clash import _UnixSocketHTTPConnection, controller_parts
 from cec_linux.logs import get_logger
 from cec_linux.util import read_json
 
@@ -115,7 +117,7 @@ def _as_bool(value: Any, default: bool) -> bool:
 
 @dataclass
 class GuardConfig:
-    controller: str = "127.0.0.1:9097"
+    controller: str = "auto"
     secret: str = ""
     group: str = "Claude"
     proxy_port: int = 7897
@@ -184,6 +186,9 @@ class GuardConfig:
         return cls.from_dict(data, dry=dry)
 
     def controller_host_port(self) -> tuple[str, int]:
+        scheme, target, parsed_port = controller_parts(self.controller)
+        if scheme == "unix":
+            return target, 9097
         host = self.controller
         port = 9097
         if ":" in host:
@@ -194,6 +199,21 @@ class GuardConfig:
 
     def guarded_names(self) -> set[str]:
         return {name.lower() for name in (*self.claude_procs, *self.client_procs) if name}
+
+
+def resolve_guard_controller(controller: str) -> str:
+    """Resolve ``auto`` through the same Clash discovery that preflight uses."""
+    value = str(controller or "").strip()
+    if value.lower() not in ("", "auto"):
+        return value
+    try:
+        from cec_linux.clash import ClashClient
+        from cec_linux.config import ClientConfig
+
+        return ClashClient.discover(ClientConfig.load()).controller
+    except Exception as exc:  # noqa: BLE001
+        log.warning("guard controller auto resolve failed: %s", exc)
+        return "127.0.0.1:9097"
 
 
 def guard_root() -> Path:
@@ -217,7 +237,9 @@ def guard_config_path(root: Path | None = None) -> Path:
 def load_guard_config(root: Path | None = None, dry: bool | None = None) -> GuardConfig:
     path = guard_config_path(root)
     try:
-        return GuardConfig.from_file(path, dry=dry)
+        cfg = GuardConfig.from_file(path, dry=dry)
+        cfg.controller = resolve_guard_controller(cfg.controller)
+        return cfg
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             f"缺少守护配置 {path}：请复制 scripts/guard/guardian.config.example.json 到该位置，"
@@ -368,12 +390,25 @@ class HealthChecker:
         return headers
 
     def _api(self, path: str, method: str = "GET", body: bytes | None = None, timeout: float | None = None) -> tuple[int, str]:
-        url = f"http://{self.cfg.controller}{path}"
-        request = urllib.request.Request(url, data=body, method=method, headers=self._headers())
+        scheme, target, port = controller_parts(self.cfg.controller)
+        request_timeout = timeout or self.timeout
+        headers = self._headers()
         if body is not None:
-            request.add_header("Content-Type", "application/json")
+            headers["Content-Type"] = "application/json"
+        if scheme == "unix":
+            connection = _UnixSocketHTTPConnection(target, int(request_timeout))
+            try:
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                return int(response.status), response.read().decode("utf-8", errors="replace")
+            except (OSError, http.client.HTTPException, TimeoutError):
+                return 0, ""
+            finally:
+                connection.close()
+        host = f"{scheme}://{target}" + (f":{port}" if port and ((scheme == "http" and port != 80) or (scheme == "https" and port != 443)) else "")
+        request = urllib.request.Request(host + path, data=body, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=request_timeout) as response:
                 return int(response.status), response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             return int(exc.code), ""
@@ -677,23 +712,29 @@ def _client_frame(opcode: int, payload: bytes) -> bytes:
 class MiniWS:
     """Minimal WebSocket client (text frames) over a raw socket, stdlib only."""
 
-    def __init__(self, host: str, port: int, path: str, secret: str = "", connect_timeout: float = 3.0):
+    def __init__(self, host: str, port: int, path: str, secret: str = "", connect_timeout: float = 3.0, socket_path: str = ""):
         self.host = host
         self.port = int(port)
         self.path = path
         self.secret = secret
         self.connect_timeout = connect_timeout
+        self.socket_path = socket_path
         self.sock: socket.socket | None = None
         self.buffer = WSBuffer()
         self._pending: list[tuple[str, Any]] = []
 
     def connect(self) -> None:
-        sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
+        if self.socket_path:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.connect_timeout)
+            sock.connect(self.socket_path)
+        else:
+            sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
         try:
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             lines = [
                 f"GET {self.path} HTTP/1.1",
-                f"Host: {self.host}:{self.port}",
+                f"Host: {self.host}" + (f":{self.port}" if self.port else ""),
                 "Upgrade: websocket",
                 "Connection: Upgrade",
                 f"Sec-WebSocket-Key: {key}",
@@ -1157,9 +1198,11 @@ class EventLoop:
             self.route_listener = None
 
     def _connect_ws(self) -> None:
-        host, port = self.cfg.controller_host_port()
+        scheme, target, port = controller_parts(self.cfg.controller)
+        socket_path = target if scheme == "unix" else ""
+        host, port = ("localhost", 0) if scheme == "unix" else self.cfg.controller_host_port()
         if self.ws_conn is None:
-            ws = MiniWS(host, port, "/connections", self.cfg.secret, connect_timeout=2.0)
+            ws = MiniWS(host, port, "/connections", self.cfg.secret, connect_timeout=2.0, socket_path=socket_path)
             try:
                 ws.connect()
                 self.ws_conn = ws
@@ -1168,7 +1211,7 @@ class EventLoop:
                 ws.close()
                 self.watcher.actions.log(f"ws /connections connect failed: {exc}")
         if self.ws_logs is None:
-            ws = MiniWS(host, port, "/logs?level=warning", self.cfg.secret, connect_timeout=2.0)
+            ws = MiniWS(host, port, "/logs?level=warning", self.cfg.secret, connect_timeout=2.0, socket_path=socket_path)
             try:
                 ws.connect()
                 self.ws_logs = ws
@@ -1178,7 +1221,8 @@ class EventLoop:
                 self.watcher.actions.log(f"ws /logs connect failed: {exc}")
         connected = self.ws_conn is not None and self.ws_logs is not None
         if connected and not self.watcher.ws_connected:
-            self.watcher.actions.log(f"ws connected: {host}:{port} (/connections + /logs)")
+            endpoint = socket_path or f"{host}:{port}"
+            self.watcher.actions.log(f"ws connected: {endpoint} (/connections + /logs)")
             self.watcher.on_ws_state(True)
 
     def _drop_ws(self, tag: str) -> None:
@@ -1373,11 +1417,13 @@ def run_once(root: Path | None = None, dry: bool = False) -> dict[str, Any]:
     guarded = scan_guarded(cfg, self_pid=os.getpid())
     checker = HealthChecker(cfg)
     result = checker.check()
-    host, port = cfg.controller_host_port()
+    scheme, target, _port = controller_parts(cfg.controller)
+    socket_path = target if scheme == "unix" else ""
+    host, port = ("localhost", 0) if scheme == "unix" else cfg.controller_host_port()
     ws_ok = True
     ws_error = ""
     for path in ("/connections", "/logs?level=warning"):
-        ws = MiniWS(host, port, path, cfg.secret, connect_timeout=2.0)
+        ws = MiniWS(host, port, path, cfg.secret, connect_timeout=2.0, socket_path=socket_path)
         try:
             ws.connect()
         except (OSError, WSClosed) as exc:

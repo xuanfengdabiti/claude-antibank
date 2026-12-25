@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cec_linux import chrome, engine as engine_mod, firefox, fonts, ipv6, licensing, proxyenv, regions, system_identity, watcher  # noqa: E402
+from cec_linux.clash import controller_parts  # noqa: E402
 from cec_linux.config import ClientConfig  # noqa: E402
 from cec_linux.engine import Engine  # noqa: E402
 
@@ -137,6 +138,7 @@ class ChromeTests(LinuxCliTestCase):
         data = json.loads((self.sysroot / "etc/opt/chrome/policies/managed" / chrome.POLICY_FILE).read_text(encoding="utf-8"))
         self.assertEqual(data["AcceptLanguages"], "en-GB,en")
         self.assertEqual(data["DnsOverHttpsMode"], "off")
+        self.assertFalse(data["QuicAllowed"])
         self.assertEqual(data["DefaultGeolocationSetting"], 2)
         self.assertNotIn("ExtensionInstallForcelist", data)
         chrome.restore_chrome(backups)
@@ -336,6 +338,7 @@ class GuardConfigTests(unittest.TestCase):
         self.assertEqual(cfg.fail_threshold, 2)
         self.assertEqual(cfg.ws_dead_sec, 3.0)
         self.assertEqual(cfg.dial_fail_threshold, 2)
+        self.assertEqual(cfg.controller, "auto")
 
     def test_list_values_accept_comma_string(self) -> None:
         cfg = watcher.GuardConfig.from_dict({"clientProcs": "agentero, Agentero", "claudeCmdPatterns": ["cli.js"]})
@@ -345,6 +348,7 @@ class GuardConfigTests(unittest.TestCase):
     def test_controller_host_port(self) -> None:
         self.assertEqual(watcher.GuardConfig(controller="127.0.0.1:9097").controller_host_port(), ("127.0.0.1", 9097))
         self.assertEqual(watcher.GuardConfig(controller="http://10.0.0.2:9090/").controller_host_port(), ("10.0.0.2", 9090))
+        self.assertEqual(controller_parts("unix:///run/clash-verge-service/users/1000/verge-mihomo.sock")[0], "unix")
 
 
 class WatcherMatchTests(unittest.TestCase):

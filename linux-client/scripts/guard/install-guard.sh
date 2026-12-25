@@ -15,9 +15,9 @@ command -v nft >/dev/null 2>&1 || echo "[WARN] 未找到 nft，封锁动作会�
 
 CONFIG_PATH="$INSTALL_DIR/guardian.config.json"
 if [ ! -f "$CONFIG_PATH" ] && [ ! -f "/etc/claude-env-client/guardian.config.json" ]; then
-  echo "缺少 guardian.config.json。" >&2
-  echo "请先复制示例并填写：cp $SCRIPT_DIR/guardian.config.example.json $CONFIG_PATH" >&2
-  exit 1
+  echo "未找到 guardian.config.json，自动写入默认配置（controller=auto）：$CONFIG_PATH"
+  cp "$SCRIPT_DIR/guardian.config.example.json" "$CONFIG_PATH"
+  echo "请按需检查 $CONFIG_PATH 中的 expectCountry / group / proxyPort。"
 fi
 
 chmod +x "$SCRIPT_DIR"/*.sh

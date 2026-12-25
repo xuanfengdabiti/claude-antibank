@@ -53,12 +53,19 @@ def write_timezone(tz: str) -> None:
         try:
             result = run(["timedatectl", "set-timezone", tz], timeout=10)
             if result.returncode == 0:
+                # timedatectl updates /etc/localtime but can leave /etc/timezone
+                # (read by some tools and by our own read_timezone) stale.
+                if not _timezone_conf_matches(tz):
+                    try:
+                        atomic_write_text(_etc() / "timezone", tz + "\n", mode=0o644)
+                    except OSError:
+                        pass
                 return
         except (OSError, Exception):
             pass
     etc = _etc()
     etc.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(etc / "timezone", tz + "\n")
+    atomic_write_text(etc / "timezone", tz + "\n", mode=0o644)
     localtime = etc / "localtime"
     try:
         if localtime.is_symlink() or localtime.exists():
@@ -66,6 +73,18 @@ def write_timezone(tz: str) -> None:
         os.symlink(f"/usr/share/zoneinfo/{tz}", localtime)
     except OSError:
         pass
+
+
+def _timezone_conf_matches(tz: str) -> bool:
+    text = read_text(_etc() / "timezone")
+    if text is None:
+        return False
+    try:
+        localtime_target = os.readlink(_etc() / "localtime")
+    except OSError:
+        localtime_target = ""
+    localtime_ok = localtime_target.endswith("/" + tz)
+    return localtime_ok and text.strip() == tz
 
 
 def parse_locale_conf(text: str | None) -> dict[str, str]:
@@ -87,9 +106,13 @@ def read_locale() -> str:
 def write_locale(lang: str, home: Path) -> None:
     existing = parse_locale_conf(read_text(locale_conf_path()))
     existing["LANG"] = lang
-    atomic_write_text(locale_conf_path(), "".join(f"{key}={value}\n" for key, value in existing.items()))
+    atomic_write_text(
+        locale_conf_path(), "".join(f"{key}={value}\n" for key, value in existing.items()), mode=0o644
+    )
     # Per-user fallback for desktop sessions (environment.d is honoured by systemd user session).
-    atomic_write_text(env_d_path(home), f"LANG={lang}\nLC_ALL={lang}\n")
+    env_path = env_d_path(home)
+    atomic_write_text(env_path, f"LANG={lang}\nLC_ALL={lang}\n", mode=0o600)
+    os.chown(env_path, home.stat().st_uid, -1)
 
 
 def capture_system(home: Path) -> dict[str, Any]:
@@ -148,13 +171,15 @@ def restore_system(backup: dict[str, Any], home: Path) -> None:
     for key, path in (("localeConf", locale_conf_path()), ("envD", env_d_path(home))):
         item = backup.get(key) or {}
         if item.get("exists") and item.get("text") is not None:
-            atomic_write_text(path, str(item["text"]))
+            atomic_write_text(path, str(item["text"]), mode=0o644 if key == "localeConf" else 0o600)
+            if key == "envD":
+                os.chown(path, home.stat().st_uid, -1)
         elif path.exists():
             path.unlink()
 
 
 def system_matches(profile: RegionProfile, home: Path) -> bool:
-    if read_timezone() != profile.timezone:
+    if read_timezone() != profile.timezone or not _timezone_conf_matches(profile.timezone):
         return False
     if read_locale() != profile.linux_locale:
         return False

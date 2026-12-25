@@ -140,7 +140,7 @@ esac
 
 # 6) 守护服务（如果安装了）
 if command -v systemctl >/dev/null 2>&1; then
-  for unit in claude-guard claude-ws-watch; do
+  for unit in claude-guard claude-guard-watchdog.timer; do
     if systemctl list-unit-files "$unit.service" >/dev/null 2>&1 && systemctl list-unit-files "$unit.service" | grep -q "$unit.service"; then
       if systemctl is-active --quiet "$unit.service"; then ok "systemd 服务 $unit 运行中"; else bad "systemd 服务 $unit 未运行"; fi
     else

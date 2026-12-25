@@ -1,7 +1,7 @@
 // Locale Guard (English) - page-level CJK font and locale signal guard.
 (() => {
   'use strict';
-  const CJK = /(simsun|nsimsun|simhei|microsoft\s*yahei|yahei|kaiti|fangsong|dengxian|mingliu|pmingliu|jhenghei|malgun|yu\s*gothic|meiryo|ms\s*gothic|batang|gulim|dotum|stfangsong|stkaiti|stsong|songti|heiti|pingfang|hiragino|noto\s*sans\s*cjk|noto\s*serif\s*cjk|source\s*han|sarasa|wqy|droid\s*sans\s*fallback|fz\w+|alibaba|宋体|黑体|楷体|仿宋|等线|微软雅黑)/i;
+  const CJK = /(simsun|nsimsun|simhei|microsoft\s*yahei|yahei|kaiti|fangsong|dengxian|mingliu|pmingliu|jhenghei|malgun|yu\s*gothic|meiryo|ms\s*gothic|batang|gulim|dotum|stfangsong|stkaiti|stsong|songti|heiti|pingfang|hiragino|noto\s*sans\s*cjk|noto\s*serif\s*cjk|source\s*han|sarasa|wen\s*quan\s*yi|wqy|droid\s*sans\s*fallback|fz\w+|alibaba|宋体|黑体|楷体|仿宋|等线|微软雅黑)/i;
   const targetLocale = String(navigator.language || '').toLowerCase().startsWith('en-us') ? 'en-US' : 'en-GB';
   try {
     const original = FontFaceSet.prototype.check;
@@ -55,5 +55,20 @@
     const locale = targetLocale === 'en-US' ? 'en-US' : 'en-GB';
     Object.defineProperty(Navigator.prototype, 'language', { get: () => locale, configurable: true });
     Object.defineProperty(Navigator.prototype, 'languages', { get: () => Object.freeze([locale, 'en']), configurable: true });
+  } catch (e) {}
+  try {
+    const locale = targetLocale === 'en-US' ? 'en-US' : 'en-GB';
+    const original = Intl.DateTimeFormat;
+    const patched = new Proxy(original, {
+      apply(target, thisArg, args) {
+        if (args[0] == null) args[0] = locale;
+        return Reflect.apply(target, thisArg, args);
+      },
+      construct(target, args, newTarget) {
+        if (args[0] == null) args[0] = locale;
+        return Reflect.construct(target, args, newTarget);
+      }
+    });
+    Object.defineProperty(Intl, 'DateTimeFormat', { value: patched, configurable: true, writable: true });
   } catch (e) {}
 })();

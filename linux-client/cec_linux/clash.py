@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import http.client
 import os
 import platform
 import re
+import socket
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,6 +24,37 @@ log = get_logger("clash")
 
 class ClashError(RuntimeError):
     pass
+
+
+class _UnixSocketHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: int):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+def _owner_uid() -> str:
+    """Return the desktop user's uid even when invoked through sudo/pkexec."""
+    for name in ("CLAUDE_ENV_OWNER_UID", "SUDO_UID"):
+        value = os.environ.get(name)
+        if value and value.isdigit():
+            return value
+    return str(os.getuid())
+
+
+def _unix_controller(value: str) -> str:
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    if value.startswith("unix://"):
+        return value
+    if value.startswith("/"):
+        return "unix://" + value
+    return value
 
 
 def _yaml_scalar(text: str, key: str) -> str:
@@ -65,6 +100,11 @@ def _candidate_configs(config: ClientConfig) -> list[dict[str, Any]]:
                 "secret": _yaml_scalar(text, "secret"),
                 "proxyPort": int(_yaml_scalar(text, "mixed-port") or _yaml_scalar(text, "port") or config.proxy_port),
             })
+            candidates.append({
+                "controller": _unix_controller(_yaml_scalar(text, "external-controller-unix")),
+                "secret": _yaml_scalar(text, "secret"),
+                "proxyPort": int(_yaml_scalar(text, "mixed-port") or _yaml_scalar(text, "port") or config.proxy_port),
+            })
     runtime_candidates = [
         verge_dir / "runtime" / "config.yaml",
         user_home() / ".config" / "clash" / "config.yaml",
@@ -80,6 +120,29 @@ def _candidate_configs(config: ClientConfig) -> list[dict[str, Any]]:
             "controller": _yaml_scalar(text, "external-controller"),
             "secret": _yaml_scalar(text, "secret"),
             "proxyPort": int(_yaml_scalar(text, "mixed-port") or _yaml_scalar(text, "port") or config.proxy_port),
+        })
+        candidates.append({
+            "controller": _unix_controller(_yaml_scalar(text, "external-controller-unix")),
+            "secret": _yaml_scalar(text, "secret"),
+            "proxyPort": int(_yaml_scalar(text, "mixed-port") or _yaml_scalar(text, "port") or config.proxy_port),
+        })
+
+    # Clash Verge's Linux service exposes mihomo's controller through a
+    # per-user Unix socket rather than a TCP external-controller port.
+    uid = _owner_uid()
+    verge_socket = sysroot() / "run" / "clash-verge-service" / "users" / uid / "verge-mihomo.sock"
+    if verge_socket.exists():
+        candidates.append({
+            "controller": f"unix://{verge_socket}",
+            "secret": "",
+            "proxyPort": config.proxy_port,
+        })
+    data_socket = verge_dir / "verge-mihomo.sock"
+    if data_socket.exists():
+        candidates.append({
+            "controller": f"unix://{data_socket}",
+            "secret": "",
+            "proxyPort": config.proxy_port,
         })
     candidates.append({"controller": "127.0.0.1:9097", "secret": "", "proxyPort": config.proxy_port})
     candidates.append({"controller": "127.0.0.1:9090", "secret": "", "proxyPort": config.proxy_port})
@@ -104,6 +167,23 @@ def candidate_configs(config: ClientConfig) -> list[dict[str, Any]]:
     return _candidate_configs(config)
 
 
+def _controller_parts(controller: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(controller)
+    if parsed.scheme == "unix":
+        return "unix", urllib.parse.unquote(parsed.path), 0
+    if parsed.scheme in ("http", "https"):
+        return parsed.scheme, parsed.hostname or "", parsed.port or (443 if parsed.scheme == "https" else 80)
+    host, _, port_text = controller.rpartition(":")
+    if host and port_text.isdigit():
+        return "http", host, int(port_text)
+    return "http", controller, 80
+
+
+def controller_parts(controller: str) -> tuple[str, str, int]:
+    """Public wrapper used by the event-driven guard's HTTP/WS clients."""
+    return _controller_parts(controller)
+
+
 class ClashClient:
     def __init__(self, controller: str, secret: str, proxy_port: int, group: str, timeout: int = 10):
         self.controller = controller.removeprefix("http://").removesuffix("/")
@@ -126,7 +206,10 @@ class ClashClient:
                 config.request_timeout_sec,
             )
             try:
-                client.get_json("/configs")
+                runtime = client.get_json("/configs")
+                live_proxy_port = runtime.get("mixed-port") or runtime.get("port")
+                if live_proxy_port:
+                    client.proxy_port = int(live_proxy_port)
                 log.info("clash controller connected: %s (proxyPort=%s)", client.controller, client.proxy_port)
                 return client
             except ClashError as exc:
@@ -145,11 +228,34 @@ class ClashClient:
         return headers
 
     def get_json(self, path: str) -> dict[str, Any]:
-        url = f"http://{self.controller}{path}"
-        request = urllib.request.Request(url, headers=self._headers())
+        return self.request_json("GET", path)
+
+    def request_json(self, method: str, path: str, body: bytes | None = None) -> dict[str, Any]:
+        scheme, target, port = _controller_parts(self.controller)
+        headers = self._headers()
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if scheme == "unix":
+            if not target:
+                raise ClashError("Clash Unix socket 路径为空。")
+            connection = _UnixSocketHTTPConnection(target, self.timeout)
+            try:
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                raw = response.read().decode("utf-8")
+                if not 200 <= response.status < 300:
+                    raise ClashError(f"Clash API {path} 返回 HTTP {response.status}。")
+                return json.loads(raw) if raw else {}
+            except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                raise ClashError(f"Clash API {path} 请求失败：{exc}") from exc
+            finally:
+                connection.close()
+        url = f"{scheme}://{target}" + (f":{port}" if port and ((scheme == "http" and port != 80) or (scheme == "https" and port != 443)) else "") + path
+        request = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
+                raw = response.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             raise ClashError(f"Clash API {path} 请求失败：{exc}") from exc
 
@@ -174,6 +280,60 @@ class ClashClient:
             raise ClashError("出口检测未返回明确国家代码，已停止配置。")
         return values
 
+    def _verify_claude_chain(self) -> tuple[bool, list[list[str]]]:
+        """Keep a Claude proxy flow open while reading Clash's connection table."""
+        proxy_socket: socket.socket | None = None
+        tls_socket: ssl.SSLSocket | None = None
+        observed_chains: list[list[str]] = []
+        try:
+            proxy_socket = socket.create_connection(("127.0.0.1", self.proxy_port), timeout=self.timeout)
+            proxy_socket.sendall(
+                b"CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n"
+            )
+            proxy_socket.settimeout(self.timeout)
+            response = bytearray()
+            while b"\r\n\r\n" not in response and len(response) < 8192:
+                chunk = proxy_socket.recv(1024)
+                if not chunk:
+                    break
+                response.extend(chunk)
+            status = bytes(response).split(b"\r\n", 1)[0]
+            if not (status.startswith(b"HTTP/1.1 200") or status.startswith(b"HTTP/1.0 200")):
+                log.debug("Claude chain probe CONNECT failed: %s", status.decode("ascii", "replace"))
+                return False, observed_chains
+
+            tls_socket = ssl.create_default_context().wrap_socket(proxy_socket, server_hostname="claude.ai")
+            proxy_socket = None
+            tls_socket.settimeout(self.timeout)
+            # Leave the HTTP headers incomplete so the route stays visible in /connections.
+            tls_socket.sendall(
+                b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: claude.ai\r\n"
+                b"User-Agent: ClaudeEnvClient-Linux/0.1\r\n"
+            )
+
+            deadline = time.monotonic() + min(1.5, max(0.3, self.timeout))
+            while time.monotonic() < deadline:
+                connections = self.get_json("/connections").get("connections", [])
+                for connection in connections:
+                    metadata = connection.get("metadata") or {}
+                    host = str(metadata.get("host") or "").lower()
+                    if "claude.ai" not in host:
+                        continue
+                    chains = [str(value) for value in (connection.get("chains") or [])]
+                    if chains and chains not in observed_chains:
+                        observed_chains.append(chains)
+                    if self.group in chains:
+                        return True, observed_chains
+                time.sleep(0.1)
+        except (OSError, ssl.SSLError, ClashError) as exc:
+            log.debug("Claude chain probe failed: %s", exc)
+        finally:
+            if tls_socket is not None:
+                tls_socket.close()
+            if proxy_socket is not None:
+                proxy_socket.close()
+        return False, observed_chains
+
     def probe(self) -> dict[str, Any]:
         runtime = self.get_json("/configs")
         if runtime.get("mode") != "rule":
@@ -184,23 +344,7 @@ class ClashClient:
         if not current_node:
             raise ClashError(f"Clash 分组 {self.group!r} 没有当前选中节点。")
         trace = self.trace()
-        chain_verified = False
-        observed_chains: list[list[str]] = []
-        try:
-            connections = self.get_json("/connections").get("connections", [])
-            for connection in connections:
-                metadata = connection.get("metadata") or {}
-                host = str(metadata.get("host") or "")
-                if "claude.ai" not in host:
-                    continue
-                chains = [str(x) for x in (connection.get("chains") or [])]
-                if chains:
-                    observed_chains.append(chains)
-                if self.group in chains:
-                    chain_verified = True
-                    break
-        except ClashError:
-            pass
+        chain_verified, observed_chains = self._verify_claude_chain()
         log.info(
             "clash probe: mode=%s group=%s node=%s country=%s ip=%s chainVerified=%s",
             runtime.get("mode"), self.group, current_node, trace.get("country"), trace.get("ip", ""), chain_verified,

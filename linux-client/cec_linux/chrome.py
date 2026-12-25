@@ -34,8 +34,9 @@ def policy_dict(profile: RegionProfile, config: ClientConfig) -> dict[str, Any]:
         "AcceptLanguages": profile.chrome_languages,
         "DnsOverHttpsMode": "off",
         "BuiltInDnsClientEnabled": False,
-        "WebRtcIPHandlingPolicy": "disable_non_proxied_udp",
+        "WebRtcIPHandling": "disable_non_proxied_udp",
         "DefaultGeolocationSetting": 2,
+        "QuicAllowed": False,
     }
     if config.extension_id_valid():
         policy["ExtensionInstallForcelist"] = [
@@ -64,7 +65,7 @@ def apply_chrome(profile: RegionProfile, config: ClientConfig) -> list[dict[str,
             path = directory / POLICY_FILE
             log.info("write chrome policy: %s", path)
             backups.append({"path": str(path), "exists": path.exists(), "text": read_text(path)})
-            atomic_write_json(path, policy_dict(profile, config))
+            atomic_write_json(path, policy_dict(profile, config), mode=0o644)
         return backups
     except Exception:
         restore_chrome(backups)
@@ -77,6 +78,6 @@ def restore_chrome(backups: list[dict[str, Any]] | None) -> None:
         if not path:
             continue
         if item.get("exists") and item.get("text") is not None:
-            atomic_write_text(path, str(item["text"]))
+            atomic_write_text(path, str(item["text"]), mode=0o644)
         elif path.exists():
             path.unlink()

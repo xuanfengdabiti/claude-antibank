@@ -14,7 +14,7 @@ linux-client/
 ├─ cec_linux/
 │  ├─ config.py               配置加载（内置 + ~/.config/claude-env-client 覆盖 + 环境变量）
 │  ├─ regions.py              地区模板（GB: Europe/London + en-GB；US: 必须指定 IANA 时区）
-│  ├─ clash.py                控制器发现（Clash Verge/mihomo/guardian.config）+ 预检（mode/分组/trace/链路）
+│  ├─ clash.py                控制器发现（Clash Verge/mihomo/guardian.config；支持 Unix socket）+ 预检（mode/分组/trace/链路）
 │  ├─ system_identity.py      时区（timedatectl/文件兜底）、locale（/etc/locale.conf + environment.d）
 │  ├─ ipv6.py                 /etc/sysctl.d/99-claude-ipv6.conf + sysctl（可选）
 │  ├─ fonts.py                字体克隆（fontTools）+ fc-cache + 可选 fontconfig rejectfont/alias
@@ -25,9 +25,10 @@ linux-client/
 │  └─ util.py                 原子写、命令执行、用户/root 判定
 ├─ scripts/
 │  ├─ install.sh / uninstall.sh   安装到 /opt/claude-env-client（或 --user）
+│  ├─ setup.sh                 Linux 一键配置（安装 → self-test → preflight → apply --full）
 │  ├─ check.sh                    一键只读体检（PASS/WARN/FAIL）
 │  └─ guard/                      守护（事件驱动 cec_linux/watcher.py + 旧轮询 guard.sh / block.sh / watchdog.sh / systemd 单元）
-└─ tests/test_linux_cli.py    17 个单元测试（unittest）
+└─ tests/test_linux_cli.py    54 个单元测试（unittest）
 ```
 
 ## 依赖
@@ -99,6 +100,7 @@ sudo bash scripts/install.sh            # 装到 /opt/claude-env-client + /usr/l
 | `--no-firefox` | 关 | 不写 Firefox `user.js` |
 | `--ipv6` | 关 | 同时系统层禁用 IPv6 |
 | `--proxy-env` | 关 | 写入 `~/.config/environment.d/95-claude-env-proxy.conf`（`HTTP_PROXY/HTTPS_PROXY/ALL_PROXY=http://127.0.0.1:<proxyPort>`，`NO_PROXY=127.0.0.1,localhost,::1`），让 **Claude Code / 第三方客户端（如 Agentero）** 在不用 TUN 时也走 Clash 混合端口 |
+| `--full` | 关 | Linux 一键完整配置：等价于同时打开 `--ipv6 --hide-fonts --proxy-env` |
 | `--skip-license` | 关 | 仅本次跳过授权检查（`requireLicense=true` 时有用） |
 | `--no-sudo` | 关 | 非 root 时直接报错，不自动 sudo |
 
@@ -120,9 +122,9 @@ sudo cec rollback             # 需要时回滚最近一次
 | `system` | 时区：`timedatectl set-timezone <tz>`（无 systemd 时写 `/etc/timezone` + `/etc/localtime` 软链）；语言：`/etc/locale.conf` 的 `LANG=xx_XX.UTF-8` + `~/.config/environment.d/90-claude-env-client.conf` | 恢复原时区（或删除新建文件/软链）、原 locale.conf 与 env.d |
 | `ipv6`（可选） | 写 `/etc/sysctl.d/99-claude-ipv6.conf`（all/default/lo=1）并 `sysctl --system` | 恢复原 conf 文件或删除，恢复原 `/proc/sys/...` 值 |
 | `proxyenv`（可选，`--proxy-env`） | `~/.config/environment.d/95-claude-env-proxy.conf`：`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY=http://127.0.0.1:<proxyPort>`、`NO_PROXY=127.0.0.1,localhost,::1` | 恢复原文件或删除 |
-| `fonts` | 扫描 `/usr/share/fonts` 的 Noto CJK / Source Han / WenQuanYi / DroidSansFallback，用 fontTools 改 name 表为 `CEC Sans` / `CEC Serif` / `CEC Hei`，克隆到 `~/.local/share/fonts/ClaudeEnvClient/cec_*`，`fc-cache -f` | 删除本次新建的克隆文件（只允许删该目录内），重新 `fc-cache -f` |
+| `fonts` | 扫描 `/usr/share/fonts` 与 `~/.local/share/fonts` 的 CJK 字体（含 Noto CJK / Source Han / WenQuanYi / Droid / Microsoft YaHei / SimSun / AR PL / WPS 等），用 fontTools 改 name 表为 `CEC Sans` / `CEC Serif` / `CEC Hei`，克隆到 `~/.local/share/fonts/ClaudeEnvClient-user/cec_*`，`fc-cache -f` | 删除本次新建的克隆文件（只允许删该目录内），重新 `fc-cache -f` |
 | `fontconfig`（`--hide-fonts`） | `~/.config/fontconfig/conf.d/60-claude-env-client.conf`：`rejectfont` 原字体路径 + `alias` 原家族名 → 克隆家族名 | 恢复原文件或删除 |
-| `chrome` | 对已安装的 Chrome/Chromium/Edge（存在 `/etc/opt/chrome`、`/etc/chromium`、`/etc/opt/edge`）写 `/etc/.../policies/managed/claude-env-client.json`：`AcceptLanguages`、`DnsOverHttpsMode=off`、`BuiltInDnsClientEnabled=false`、`WebRtcIPHandlingPolicy=disable_non_proxied_udp`、`DefaultGeolocationSetting=2`；`chromeExtensionId` 有效时追加 `ExtensionInstallForcelist` | 恢复原文件或删除 |
+| `chrome` | 对已安装的 Chrome/Chromium/Edge（存在 `/etc/opt/chrome`、`/etc/chromium`、`/etc/opt/edge`）写 `/etc/.../policies/managed/claude-env-client.json`：`AcceptLanguages`、`DnsOverHttpsMode=off`、`BuiltInDnsClientEnabled=false`、`WebRtcIPHandling=disable_non_proxied_udp`、`QuicAllowed=false`、`DefaultGeolocationSetting=2`；`chromeExtensionId` 有效时追加 `ExtensionInstallForcelist` | 恢复原文件或删除 |
 | `firefox` | 对 `~/.mozilla/firefox/*` 的每个 profile 写 `user.js` 的 `// >>> claude-env-client` 区块（`intl.locale.requested`、`general.useragent.locale`、`network.trr.mode=5`、`network.dns.native_https_rr.enabled=false`、`network.http.http3.enable=false`、`media.peerconnection.enabled=false`），保留原有内容 | 恢复原 `user.js` 或删除 |
 
 > 没检测到的项（例如没装 Chrome、没有中文字体、没有 Firefox）不会失败，会写入 `warnings` 并跳过。

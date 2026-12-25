@@ -24,7 +24,7 @@ def chrome_policy_specs(profile: RegionProfile) -> list[dict[str, Any]]:
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "AcceptLanguages", "data": profile.chrome_languages, "type": sz},
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "DnsOverHttpsMode", "data": "off", "type": sz},
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "BuiltInDnsClientEnabled", "data": 0, "type": dword},
-        {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "WebRtcIPHandlingPolicy", "data": "disable_non_proxied_udp", "type": sz},
+        {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "WebRtcIPHandling", "data": "disable_non_proxied_udp", "type": sz},
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "DefaultGeolocationSetting", "data": 2, "type": dword},
     ]
 
