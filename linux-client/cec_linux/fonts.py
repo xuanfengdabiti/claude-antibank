@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from cec_linux.logs import get_logger
-from cec_linux.util import atomic_write_text, read_text, run, sysroot, user_home, which
+from cec_linux.util import atomic_write_text, read_text, run, sysroot, user_home, user_uid, which
 
 log = get_logger("fonts")
 
@@ -285,6 +285,12 @@ class FontManager:
                 log.info("font clone %s -> %s (family=%s created=%s)", source, destination, family, created)
                 if created:
                     descriptions = clone_font(source, destination, family)
+                    try:
+                        uid = user_uid()
+                        if uid is not None and os.geteuid() == 0:
+                            os.chown(destination, uid, -1)
+                    except OSError:
+                        pass
                 else:
                     validate_clone(destination)
                     descriptions = describe_clone(destination)
@@ -388,7 +394,12 @@ def apply_fontconfig(home: Path | None = None) -> dict[str, Any]:
     sources = discover_sources()
     path = fontconfig_conf_path(home)
     backup = {"path": str(path), "exists": path.exists(), "text": read_text(path)}
-    atomic_write_text(path, build_fontconfig_conf(sources))
+    atomic_write_text(path, build_fontconfig_conf(sources), mode=0o644)
+    try:
+        if os.geteuid() == 0:
+            os.chown(path, (home or user_home()).stat().st_uid, -1)
+    except OSError:
+        pass
     _fc_cache()
     return backup
 
@@ -398,7 +409,7 @@ def restore_fontconfig(backup: dict[str, Any]) -> None:
     if not path:
         return
     if backup.get("exists") and backup.get("text") is not None:
-        atomic_write_text(path, str(backup["text"]))
+        atomic_write_text(path, str(backup["text"]), mode=0o644)
     elif path.exists():
         path.unlink()
     _fc_cache()

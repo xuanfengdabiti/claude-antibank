@@ -53,7 +53,7 @@ def _apply_runtime() -> None:
 
 def apply_ipv6() -> None:
     log.info("apply ipv6 disable: %s", conf_path())
-    atomic_write_text(conf_path(), conf_text())
+    atomic_write_text(conf_path(), conf_text(), mode=0o644)
     _apply_runtime()
 
 
@@ -66,7 +66,7 @@ def restore_ipv6(backup: dict[str, Any]) -> None:
     conf = backup.get("conf") or {}
     path = conf_path()
     if conf.get("exists") and conf.get("text") is not None:
-        atomic_write_text(path, str(conf["text"]))
+        atomic_write_text(path, str(conf["text"]), mode=0o644)
     elif path.exists():
         path.unlink()
     values = backup.get("values") or {}
@@ -87,9 +87,12 @@ def restore_ipv6(backup: dict[str, Any]) -> None:
 
 def ipv6_matches() -> bool:
     text = read_text(conf_path()) or ""
-    for key in KEYS:
-        if f"net.ipv6.conf.{key}.disable_ipv6=1" not in text:
-            return False
+    if text:
+        for key in KEYS:
+            if f"net.ipv6.conf.{key}.disable_ipv6=1" not in text:
+                return False
+    elif not conf_path().exists():
+        return False
     values = read_values()
     for key in KEYS:
         value = values.get(key)
