@@ -137,6 +137,21 @@ def _candidate_configs(config: ClientConfig) -> list[dict[str, Any]]:
             "secret": "",
             "proxyPort": config.proxy_port,
         })
+    # A systemd service runs as root and has no SUDO_USER/CLAUDE_ENV_OWNER_UID,
+    # so the per-uid socket above resolves to users/0. The desktop user's socket
+    # is still the only working controller; scan per-user service sockets as a
+    # fallback (root can access them, unprivileged callers simply get EACCES and
+    # probe skips the candidate).
+    service_users = sysroot() / "run" / "clash-verge-service" / "users"
+    try:
+        for socket_path in sorted(service_users.glob("*/verge-mihomo.sock")):
+            candidates.append({
+                "controller": f"unix://{socket_path}",
+                "secret": "",
+                "proxyPort": config.proxy_port,
+            })
+    except OSError:
+        pass
     data_socket = verge_dir / "verge-mihomo.sock"
     if data_socket.exists():
         candidates.append({

@@ -340,6 +340,19 @@ class GuardConfigTests(unittest.TestCase):
         self.assertEqual(cfg.dial_fail_threshold, 2)
         self.assertEqual(cfg.controller, "auto")
 
+    def test_root_service_socket_discovery(self) -> None:
+        from cec_linux import clash as clash_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock = root / "run" / "clash-verge-service" / "users" / "1000" / "verge-mihomo.sock"
+            sock.parent.mkdir(parents=True)
+            sock.write_text("")
+            fake_config = self.config if hasattr(self, "config") else ClientConfig()
+            with mock.patch.object(clash_mod, "sysroot", return_value=root):
+                candidates = clash_mod._candidate_configs(fake_config)
+            controllers = [item["controller"] for item in candidates]
+            self.assertIn("unix://" + str(sock), controllers)
+
     def test_list_values_accept_comma_string(self) -> None:
         cfg = watcher.GuardConfig.from_dict({"clientProcs": "agentero, Agentero", "claudeCmdPatterns": ["cli.js"]})
         self.assertEqual(cfg.client_procs, ["agentero", "Agentero"])

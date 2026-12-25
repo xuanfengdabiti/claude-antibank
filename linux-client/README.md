@@ -28,7 +28,7 @@ linux-client/
 │  ├─ setup.sh                 Linux 一键配置（安装 → self-test → preflight → apply --full）
 │  ├─ check.sh                    一键只读体检（PASS/WARN/FAIL）
 │  └─ guard/                      守护（事件驱动 cec_linux/watcher.py + 旧轮询 guard.sh / block.sh / watchdog.sh / systemd 单元）
-└─ tests/test_linux_cli.py    54 个单元测试（unittest）
+└─ tests/test_linux_cli.py    55 个单元测试（unittest）
 ```
 
 ## 依赖
@@ -226,7 +226,7 @@ sudo cec watch --dry                           # 前台试跑，只记录
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 54 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
+python3 -m unittest discover -s tests -v   # 55 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
 ```
 
 ## Linux 与 Windows 版的差异（有意为之）

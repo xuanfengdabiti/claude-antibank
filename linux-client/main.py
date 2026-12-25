@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import os
 import platform
 import sys
@@ -59,8 +60,23 @@ def ensure_root(argv: list[str]) -> None:
     if os.environ.get("CLAUDE_ENV_NO_SUDO") == "1":
         raise RuntimeError("该操作需要 root 权限，请使用 sudo 运行。")
     sudo = which("sudo")
-    if not sudo:
-        raise RuntimeError("该操作需要 root 权限，但未找到 sudo，请以 root 身份运行。")
+    pkexec = which("pkexec")
+    use_pkexec = False
+    if sudo:
+        try:
+            check = subprocess.run([sudo, "-n", "true"], capture_output=True, timeout=3, check=False)
+            use_pkexec = check.returncode != 0
+        except (OSError, subprocess.SubprocessError):
+            use_pkexec = True
+    elif pkexec:
+        use_pkexec = True
+    if use_pkexec:
+        if not pkexec:
+            raise RuntimeError("该操作需要 root 权限，但未找到 sudo/pkexec，请以 root 身份运行。")
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            raise RuntimeError("该操作需要 root 权限。sudo 无法免密时请在图形桌面中运行，或直接用 sudo 运行。")
+    elif not sudo:
+        raise RuntimeError("该操作需要 root 权限，但未找到 sudo/pkexec，请以 root 身份运行。")
     env_args = [
         f"CLAUDE_ENV_HOME={state_root()}",
         f"CLAUDE_ENV_USER_HOME={user_home()}",
@@ -84,6 +100,9 @@ def ensure_root(argv: list[str]) -> None:
         if os.environ.get(key):
             env_args.append(f"{key}={os.environ[key]}")
     script = str(Path(__file__).resolve())
+    if use_pkexec:
+        cmd = [pkexec, "env", *env_args, sys.executable, script, *argv]
+        os.execvp(pkexec, cmd)
     cmd = [sudo, "-E", "env", *env_args, sys.executable, script, *argv]
     os.execvp(sudo, cmd)
 
