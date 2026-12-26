@@ -199,7 +199,7 @@ cec deactivate
 | 模式 | `mode != rule`（先自动 PATCH 回 `rule`，0.4s 后复检仍不对 → 计数，达 `failThreshold` 封锁） |
 | 代理端口 | `127.0.0.1:<proxyPort>` 关闭 |
 | TUN | 未启用（`requireTun=true` 时） |
-| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 且 `strictNetwork=true` → **立即**封锁（「断网就不能用」的关键） |
+| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 且 `strictNetwork=true` → **软失败**（按 `failThreshold` 连续计数，单次超时不再立即封锁——见 2026-12-26 01:07 修复） |
 
 - 封锁动作（**目的地址级，不是整机断网**）：先 `kill -9` 所有被守护 PID（含进程树），再解析 Anthropic 域名（`getent` + 直连公共 DNS，覆盖 Clash fake-IP 198.18.0.0/15）得到目的地址，在 `table inet claude_guard` 中仅对**非 root 进程 → 这些地址**出站 `drop`；`lo`、root（mihomo/系统）与 `exitEndpointIp:exitEndpointPort` 始终放行。解析不到 Anthropic 地址时**只杀进程、不加 drop 规则**，绝不回退到整机封锁。写 `logs/claude-guard.state=blocked`。
 - 解封：健康校验连续通过 `okThreshold`（默认 2）次后删除 nft 表、`state=open`。封锁态下每 `blockedRecheckSec`（默认 3s）复检一次，恢复即通。

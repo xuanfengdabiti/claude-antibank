@@ -816,6 +816,29 @@ class WatcherStateMachineTests(LinuxCliTestCase):
         actions.cleanup_on_exit()
         self.assertEqual(actions.state(), "open")  # dry block wrote nothing
 
+    def test_trace_timeout_is_soft_not_immediate_block(self) -> None:
+        # 2026-12-26 01:07: one brief trace timeout used to kill Claude
+        # Desktop/Claude Code instantly.  It must take failThreshold strikes.
+        obj, _checker, actions = self._make(
+            watcher.CheckResult(False, "trace failed (proxy/exit unreachable)", hard=False)
+        )
+        self.assertEqual(obj.evaluate("connection activity"), "failed")
+        self.assertEqual(actions.state(), "open")
+        self.now += 1.0
+        self.assertEqual(obj.evaluate("connection activity"), "blocked")
+        self.assertEqual(actions.state(), "blocked")
+
+
+class HealthCheckerTests(unittest.TestCase):
+    def test_trace_timeout_is_soft(self) -> None:
+        h = watcher.HealthChecker(watcher.GuardConfig(strict_network=True))
+        with mock.patch.object(h, "_api", return_value=(200, json.dumps({"mode": "rule", "tun": {"enable": True}}))), \
+             mock.patch.object(h, "port_open", return_value=True), \
+             mock.patch.object(h, "trace_loc", return_value=""):
+            result = h.check()
+        self.assertFalse(result.ok)
+        self.assertFalse(result.hard)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

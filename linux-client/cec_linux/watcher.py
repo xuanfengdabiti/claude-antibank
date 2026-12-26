@@ -479,7 +479,11 @@ class HealthChecker:
         if loc:
             return CheckResult(False, f"exit {loc} != {self.cfg.expect_country}", hard=True, loc=loc)
         if self.cfg.strict_network:
-            return CheckResult(False, "trace failed (proxy/exit unreachable)", hard=True)
+            # A single timed-out trace is not proof of a leak (Clash can be
+            # briefly busy).  Count it as a soft failure so failThreshold /
+            # the dial-fail window apply and a transient blip does not kill
+            # every Claude process.
+            return CheckResult(False, "trace failed (proxy/exit unreachable)", hard=False)
         return CheckResult(True, loc="")
 
 
