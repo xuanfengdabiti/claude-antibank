@@ -28,7 +28,7 @@ linux-client/
 │  ├─ setup.sh                 Linux 一键配置（安装 → self-test → preflight → apply --full）
 │  ├─ check.sh                    一键只读体检（PASS/WARN/FAIL）
 │  └─ guard/                      守护（事件驱动 cec_linux/watcher.py + 旧轮询 guard.sh / block.sh / watchdog.sh / systemd 单元）
-└─ tests/test_linux_cli.py    65 个单元测试（unittest）
+└─ tests/test_linux_cli.py    68 个单元测试（unittest）
 ```
 
 ## 依赖
@@ -191,7 +191,7 @@ cec deactivate
 - 第三方客户端**非 Anthropic 流量**（如 github.com 走 PROXY/DIRECT）不要求走 `Claude` 组，不会被误封。
 - 客户端层：`cec apply --proxy-env` 会写用户级 `HTTP(S)_PROXY`（不用 TUN 时让 CLI/第三方客户端也走 Clash）；用 TUN 时由 Clash 接管。
 
-### 健康校验（任一不通过即 fail-closed）
+### 健康校验（控制器/端口/TUN 异常即 fail-closed；trace 超时按指南 §4.2 只记录）
 
 | 检查 | 异常判定 |
 |---|---|
