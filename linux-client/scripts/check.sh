@@ -82,6 +82,7 @@ else
   warn "连接快照未捕获 Claude 链路（打开 Claude 网页/客户端后重试）"
 fi
 if [ "$(get "$TMP/preflight.json" clash.tun.enable)" = "True" ]; then ok "TUN 已启用"; else warn "TUN 未启用或未读取到 tun.enable"; fi
+if [ "$(get "$TMP/preflight.json" clash.tun.strict-route)" = "True" ]; then ok "TUN strict-route 已启用"; else warn "TUN strict-route 未启用（期望 true）"; fi
 
 # 3) 当前环境状态
 "$PY" "$DIR/main.py" status --json > "$TMP/status.json" 2>/dev/null || true
