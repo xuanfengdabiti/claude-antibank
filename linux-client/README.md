@@ -249,7 +249,7 @@ bash scripts/guard/unblock-network.sh --full
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 63 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
+python3 -m unittest discover -s tests -v   # 65 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
 ```
 
 ## Linux 与 Windows 版的差异（有意为之）
