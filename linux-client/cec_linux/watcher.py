@@ -1109,10 +1109,32 @@ class GuardActions:
             return []
         targets = collect_tree(table, set(matched)) - {os.getpid()}
         killed: list[int] = []
+        # SIGTERM first: an interactive TUI (Claude Code) can restore its
+        # terminal settings/cursor before exiting.  A SIGKILL-only kill leaves
+        # Konsole in raw/alt-screen state and can dump huge escape sequences
+        # after the shell prompt.  SIGKILL is still the fallback after 0.25s.
+        for pid in sorted(targets):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            alive = False
+            for pid in targets:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                    break
+                except (ProcessLookupError, PermissionError, OSError):
+                    continue
+            if not alive:
+                break
+            time.sleep(0.02)
         for pid in sorted(targets):
             try:
                 os.kill(pid, signal.SIGKILL)
-                killed.append(pid)
             except (ProcessLookupError, PermissionError, OSError):
                 continue
         return killed
