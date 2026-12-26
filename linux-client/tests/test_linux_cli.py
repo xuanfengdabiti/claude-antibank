@@ -331,7 +331,7 @@ class GuardConfigTests(unittest.TestCase):
         self.assertEqual(cfg.claude_procs, ["claude", "claude-desktop"])
         self.assertEqual(cfg.client_procs, ["agentero", "Agentero"])
         self.assertEqual(cfg.claude_cmd_patterns, ["@anthropic-ai/claude-code", "claude-code/cli.js"])
-        self.assertTrue(cfg.strict_network)
+        self.assertFalse(cfg.strict_network)
         self.assertTrue(cfg.require_tun)
         self.assertEqual(cfg.expect_country, "GB")
         self.assertEqual(cfg.reconcile_sec, 10.0)
@@ -828,6 +828,24 @@ class WatcherStateMachineTests(LinuxCliTestCase):
         self.assertEqual(obj.evaluate("connection activity"), "blocked")
         self.assertEqual(actions.state(), "blocked")
 
+    def test_trace_timeout_neutral_never_blocks(self) -> None:
+        # Guide §4.2: a bare trace timeout is record-only, not a leak.
+        obj, _checker, actions = self._make(
+            watcher.CheckResult(False, "trace unavailable (record only)", hard=False, neutral=True)
+        )
+        self.assertEqual(obj.evaluate("connection activity"), "failed")
+        self.now += 1.0
+        self.assertEqual(obj.evaluate("connection activity"), "failed")
+        self.assertEqual(actions.state(), "open")
+
+    def test_network_down_still_blocks_with_neutral_trace(self) -> None:
+        # §7 #19: real link/route loss must still fail closed.
+        obj, _checker, actions = self._make(
+            watcher.CheckResult(False, "trace unavailable (record only)", hard=False, neutral=True)
+        )
+        self.assertFalse(obj.on_network_events([("link", 3, 0)]))
+        self.assertEqual(actions.state(), "blocked")
+
 
 class HealthCheckerTests(unittest.TestCase):
     def test_trace_timeout_is_soft(self) -> None:
@@ -838,6 +856,16 @@ class HealthCheckerTests(unittest.TestCase):
             result = h.check()
         self.assertFalse(result.ok)
         self.assertFalse(result.hard)
+
+    def test_trace_timeout_neutral_by_default(self) -> None:
+        h = watcher.HealthChecker(watcher.GuardConfig())
+        with mock.patch.object(h, "_api", return_value=(200, json.dumps({"mode": "rule", "tun": {"enable": True}}))), \
+             mock.patch.object(h, "port_open", return_value=True), \
+             mock.patch.object(h, "trace_loc", return_value=""):
+            result = h.check()
+        self.assertFalse(result.ok)
+        self.assertFalse(result.hard)
+        self.assertTrue(result.neutral)
 
 
 if __name__ == "__main__":

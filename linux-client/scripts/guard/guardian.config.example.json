@@ -8,7 +8,7 @@
   "claudeProcs": "claude,claude-desktop",
   "claudeCmdPatterns": "@anthropic-ai/claude-code,claude-code/cli.js",
   "clientProcs": "agentero,Agentero",
-  "strictNetwork": true,
+  "strictNetwork": false,
   "requireTun": true,
   "failThreshold": 2,
   "okThreshold": 2,

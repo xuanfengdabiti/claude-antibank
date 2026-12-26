@@ -126,7 +126,7 @@ class GuardConfig:
     claude_procs: list[str] = field(default_factory=lambda: ["claude", "claude-desktop"])
     claude_cmd_patterns: list[str] = field(default_factory=lambda: ["@anthropic-ai/claude-code", "claude-code/cli.js"])
     client_procs: list[str] = field(default_factory=lambda: ["agentero", "Agentero"])
-    strict_network: bool = True
+    strict_network: bool = False
     require_tun: bool = True
     fail_threshold: int = 2
     ok_threshold: int = 2
@@ -161,7 +161,7 @@ class GuardConfig:
                 ["@anthropic-ai/claude-code", "claude-code/cli.js"],
             ),
             client_procs=_as_list(raw.get("clientProcs"), ["agentero", "Agentero"]),
-            strict_network=_as_bool(raw.get("strictNetwork"), True),
+            strict_network=_as_bool(raw.get("strictNetwork"), False),
             require_tun=_as_bool(raw.get("requireTun"), True),
             fail_threshold=max(1, int(raw.get("failThreshold") or 2)),
             ok_threshold=max(1, int(raw.get("okThreshold") or 2)),
@@ -374,9 +374,16 @@ class CheckResult:
     problem: str = ""
     hard: bool = False
     loc: str = ""
+    neutral: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {"ok": self.ok, "problem": self.problem, "hard": self.hard, "loc": self.loc}
+        return {
+            "ok": self.ok,
+            "problem": self.problem,
+            "hard": self.hard,
+            "loc": self.loc,
+            "neutral": self.neutral,
+        }
 
 
 class HealthChecker:
@@ -484,7 +491,9 @@ class HealthChecker:
             # the dial-fail window apply and a transient blip does not kill
             # every Claude process.
             return CheckResult(False, "trace failed (proxy/exit unreachable)", hard=False)
-        return CheckResult(True, loc="")
+        # Guide §4.2: a trace timeout/probe failure is not proof of a leak.
+        # Record it, but neither block nor count it as healthy.
+        return CheckResult(False, "trace unavailable (record only)", hard=False, neutral=True)
 
 
 # ------------------------------------------------------------------ netlink IO
@@ -1295,6 +1304,11 @@ class Watcher:
             self.actions.log(f"not armed yet ({trigger}: {result.problem}); waiting for a healthy check")
             self._schedule_retry(0.4 if quick_retry else 0.5)
             return "failed"
+        if result.neutral:
+            self.actions.log(f"trace unavailable ({trigger}: {result.problem}); recorded only")
+            if quick_retry:
+                self._schedule_retry(0.4)
+            return "failed"
         now = self.clock()
         if result.hard:
             self.fail_times.clear()
@@ -1400,7 +1414,11 @@ class Watcher:
                 self.actions.log("not armed yet; not blocking on network down")
                 self._schedule_retry(0.5)
                 return False
-            self.evaluate("network down", quick_retry=False)
+            outcome = self.evaluate("network down", quick_retry=False)
+            if outcome == "failed" and self.armed and (self.running() or self.actions.state() == "blocked"):
+                # Guide §7 #19: a real link/route loss must still fail closed,
+                # even though a bare trace timeout is record-only.
+                self.actions.block("network down (link lost / default route removed)")
             return False
         return changed
 

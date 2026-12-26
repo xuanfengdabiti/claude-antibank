@@ -199,7 +199,7 @@ cec deactivate
 | 模式 | `mode != rule`（先自动 PATCH 回 `rule`，0.4s 后复检仍不对 → 计数，达 `failThreshold` 封锁） |
 | 代理端口 | `127.0.0.1:<proxyPort>` 关闭 |
 | TUN | 未启用（`requireTun=true` 时） |
-| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 且 `strictNetwork=true` → **软失败**（按 `failThreshold` 连续计数，单次超时不再立即封锁——见 2026-12-26 01:07 修复） |
+| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 默认只记录（`strictNetwork=false`，指南 §4.2）；`strictNetwork=true` 为旧版 fail-closed，按 `failThreshold` 连续计数后封锁 |
 
 - 封锁动作（**目的地址级，不是整机断网**）：先 `kill -9` 所有被守护 PID（含进程树），再解析 Anthropic 域名（`getent` + 直连公共 DNS，覆盖 Clash fake-IP 198.18.0.0/15）得到目的地址，在 `table inet claude_guard` 中仅对**非 root 进程 → 这些地址**出站 `drop`；`lo`、root（mihomo/系统）与 `exitEndpointIp:exitEndpointPort` 始终放行。解析不到 Anthropic 地址时**只杀进程、不加 drop 规则**，绝不回退到整机封锁。写 `logs/claude-guard.state=blocked`。
 - 解封：健康校验连续通过 `okThreshold`（默认 2）次后删除 nft 表、`state=open`。封锁态下每 `blockedRecheckSec`（默认 3s）复检一次，恢复即通。
@@ -226,7 +226,7 @@ sudo cec watch --dry                           # 前台试跑，只记录
 - `guard.sh` + `block.sh`：旧轮询兜底实现（`pollSec` 轮询），仅在不想用事件守护时手动运行；`block.sh` 也可被外部事件脚本调用。
 - `watchdog.sh`：心跳（`logs/claude-guard.heartbeat`，守护每 2s 刷新）超过 `watchdogGuardSec`（45s）→ `systemctl restart claude-guard`。
 - `systemd/`：`claude-guard.service`（事件守护）、`claude-guard-watchdog.service/.timer`（模板 `@INSTALL_DIR@` 由安装脚本替换）。
-- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/failThreshold/okThreshold/traceTimeoutSec/traceMinIntervalSec/dialFailWindowSec/dialFailThreshold/wsDeadSec/wsReconnectSec/blockedRecheckSec/reconcileSec/exitEndpointIp/exitEndpointPort`（`pollSec` 仅旧轮询脚本使用）。
+- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/failThreshold/okThreshold/traceTimeoutSec/traceMinIntervalSec/dialFailWindowSec/dialFailThreshold/wsDeadSec/wsReconnectSec/blockedRecheckSec/reconcileSec/exitEndpointIp/exitEndpointPort`（`pollSec` 仅旧轮询脚本使用；`strictNetwork` 默认 `false`，trace 超时只记录，真实断网/拨号失败/WS 断开仍 fail-closed）。
 
 > 封锁是**目的地址级**的（见上）；`exitEndpointIp/exitEndpointPort` 留空时仍放行 root 与 `lo`，不会断掉整机。proc connector 需要 root（`CAP_NET_ADMIN`）与内核 `CONFIG_PROC_EVENTS`（Ubuntu/Debian 通用内核默认开启）；不可用时自动退回对账扫描并在日志说明。
 
@@ -249,7 +249,7 @@ bash scripts/guard/unblock-network.sh --full
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 65 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
+python3 -m unittest discover -s tests -v   # 68 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
 ```
 
 ## Linux 与 Windows 版的差异（有意为之）

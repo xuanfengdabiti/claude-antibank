@@ -121,7 +121,7 @@ def process_scan(guard_cfg: dict[str, Any]) -> dict[str, Any]:
         "configuredProcs": procs,
         "configuredPatterns": patterns,
         "configuredClients": clients,
-        "strictNetwork": guard_cfg.get("strictNetwork", True),
+        "strictNetwork": guard_cfg.get("strictNetwork", False),
         "failThreshold": guard_cfg.get("failThreshold", 2),
         "reconcileSec": guard_cfg.get("reconcileSec", 10),
         "wsDeadSec": guard_cfg.get("wsDeadSec", 3),
@@ -374,7 +374,7 @@ def format_report(report: dict[str, Any]) -> str:
     add(f"  精确进程名 claudeProcs: {', '.join(proc.get('configuredProcs') or []) or '-'}")
     add(f"  命令行匹配 claudeCmdPatterns: {', '.join(proc.get('configuredPatterns') or []) or '-'}")
     add(f"  第三方客户端 clientProcs（含整棵进程树）: {', '.join(proc.get('configuredClients') or []) or '-'}")
-    add(f"  严格网络模式 strictNetwork={proc.get('strictNetwork')} failThreshold={proc.get('failThreshold')}（断网/代理不可用/出口探测失败同样封锁）")
+    add(f"  严格网络模式 strictNetwork={proc.get('strictNetwork')} failThreshold={proc.get('failThreshold')}（false=按指南 §4.2 trace 超时只记录；true=旧版 fail-closed）")
     add(f"  实时守护: sudo cec watch（内核进程事件 proc connector + rtnetlink 链路事件 + mihomo WS /connections+/logs；wsDeadSec={proc.get('wsDeadSec')}；reconcileSec={proc.get('reconcileSec')} 仅兜底对账）")
     if not proc.get("scanAvailable"):
         add("  [WARN] 未找到 ps，无法列出进程（仅 Linux 环境支持）")
