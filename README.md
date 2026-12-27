@@ -40,6 +40,10 @@ powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -Restore late
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1        # 客户端 + 最近还原点 + 守护体检
 powershell -ExecutionPolicy Bypass -File scripts\guard\install-guard.ps1   # 安装计划任务守护（管理员）
 powershell -ExecutionPolicy Bypass -File scripts\guard\unblock-guard.ps1   # 一键解封（管理员）
+
+# 生成发给别人电脑用的一次性脚本（内嵌客户端，先建还原点，跑完自动销毁）
+$py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"; & $py tools\build_onetime.py
+# 产物：dist-onetime\ClaudeEnvClient-OneTime.ps1
 ```
 
 > GUI 授权区只有「授权码 + 登录」，授权服务器地址内置（`https://new.chenbo.cc:18443`），用户级配置不能覆盖；输入框默认掩码，可点「显示」查看，登录后自动清空并清理剪贴板。

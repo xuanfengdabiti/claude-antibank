@@ -29,3 +29,6 @@ cec_linux.egg-info/
 Thumbs.db
 .idea/
 .vscode/
+
+# One-time self-deleting script build output
+windows-client/dist-onetime/

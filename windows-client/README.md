@@ -29,6 +29,8 @@ windows-client/
 │  └─ manage.py            管理 CLI：init / issue / revoke / list
 ├─ chrome-extension/       随客户端打包的扩展源码（manifest v3 + spoof.js）
 ├─ tools/pack_extension.py 用 Chrome 打包 CRX、算 Extension ID、生成 update.xml
+├─ tools/build_onetime.py  生成一次性自动销毁脚本（内嵌负载）→ dist-onetime\ClaudeEnvClient-OneTime.ps1
+├─ tools/onetime_template.ps1  一次性脚本模板（解包/还原点/Python 检测/清理/自删）
 ├─ scripts/
 │  ├─ setup.ps1            一键（自动提权）：第 1 步先创建系统还原点 → 装依赖 → 自检 → 预检 → 应用 → 可选安装守护 → 体检
 │  ├─ restore-point.ps1    系统还原点：-Check 可用性 / -Create 创建 / -List 列出 / -Restore <序号|latest> 还原（会重启）
@@ -172,6 +174,40 @@ rstrui.exe
   或环境变量 `CLAUDE_ENV_SKIP_RESTORE_POINT=1`（仅建议用于系统还原组件被精简的机器，例如部分精简版 / IoT 镜像）。
 - 如果机器上没有系统还原组件（缺 `srclient.dll`、`SystemRestoreProv` WMI 提供程序或 COM 类未注册、被组策略
   `DisableSR=1` 禁用、系统盘剩余空间不足 1GB），`-Check` / `-Create` / `--apply` 都会给出具体诊断并中止。
+
+## 一次性自动销毁脚本（发给别人电脑用）
+
+把整个客户端 + 脚本打包成**单个 .ps1**，在目标电脑上双击/右键运行：自动提权 → 解包到临时目录 →
+**先建系统还原点** → 依赖/自检/预检/应用/体检 → 删除临时目录 → **自动销毁脚本自身**，不在对方电脑上留文件。
+
+```powershell
+cd windows-client
+# 生成（改了客户端代码后重新生成一次即可）
+$py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
+& $py tools\build_onetime.py
+# 产物：dist-onetime\ClaudeEnvClient-OneTime.ps1（约 100 KB，内嵌负载）
+```
+
+在目标电脑上运行（右键“使用 PowerShell 运行”，或命令行）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -Guard          # 同时安装实时守护
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoChrome -NoFonts
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -InstallPython  # 没装 Python 时自动下载安装 3.12
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -SkipRestorePoint  # 跳过还原点（不推荐）
+```
+
+行为说明：
+
+- 目标机没有 Python 3.12 时会询问是否自动下载安装（`-InstallPython` 可跳过询问；`python.org` 官方安装包，静默安装）。
+- 还原点失败即中止、不做任何修改（与 `setup.ps1` 同一套 fail-closed 逻辑）；成功后会留下
+  `%LOCALAPPDATA%\ClaudeEnvClient\restore-point.json` 与事务记录，可用 `rstrui.exe` 还原。
+- 结束时删除：临时解包目录 `%TEMP%\cec-ot-*`、脚本自身文件，以及 PowerShell 命令历史里提到该脚本的行；
+  传 `-KeepScript` 可保留脚本（调试用）。
+- 加 `-Guard` 时守护脚本会复制到 `%ProgramData%\ClaudeEnvClient\guard`（计划任务需要长期存在的脚本，这部分不随临时目录删除）。
+- 内嵌负载做了简单混淆（zip → XOR → base64），目的是防顺手解包，不是密码学保护；脚本**运行前**拿到文件的人仍可解开，
+  真正的“防盗”是**运行后不留任何文件**。临时目录里的解包文件在运行期间短暂存在，结束后一并删除。
 
 ## 实时守护（Windows，事件驱动 fail-closed）
 
