@@ -4,13 +4,16 @@
 #   powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1
 #   powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -Guard
 #   powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoChrome -NoFonts
+# 换一台电脑时按那台电脑的 Clash 情况调整（不填则自动探测）：
+#   -ClashGroup <分组名> -ProxyPort <端口> -ClashController <host:port> -ClashSecret <secret>
 # 可选参数：
 #   -Guard            同时安装实时守护（守护脚本会复制到 %ProgramData%\ClaudeEnvClient\guard 长期保留）
 #   -NoGuard          不安装守护（默认）
 #   -NoFonts / -NoChrome / -NoLocation / -AllowIpv6   透传给 setup.ps1
 #   -SkipRestorePoint 跳过系统还原点（不推荐）
-#   -InstallPython    未检测到 Python 3.12 时自动下载安装（静默）
+#   -NoInstallPython  没装 Python 3.12 时不自动安装（默认自动下载安装）
 #   -Python <路径>    指定 Python 解释器
+#   -NoPause          结束时不等待回车（默认会停一下方便看汇总）
 #   -KeepScript       调试用：运行完不删除自身
 param(
     [switch]$Guard,
@@ -21,8 +24,14 @@ param(
     [switch]$AllowIpv6,
     [switch]$SkipRestorePoint,
     [switch]$InstallPython,
+    [switch]$NoInstallPython,
+    [switch]$NoPause,
     [switch]$KeepScript,
     [string]$Python = '',
+    [string]$ClashGroup = '',
+    [string]$ProxyPort = '',
+    [string]$ClashController = '',
+    [string]$ClashSecret = '',
     [switch]$NoElevate
 )
 
@@ -61,10 +70,12 @@ if (-not (Test-Admin)) {
     if ($NoElevate) { Write-Host '需要管理员权限：请用“以管理员身份运行”的 PowerShell 执行本脚本。'; exit 1 }
     Write-Host '正在请求管理员权限（UAC）...'
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $ScriptSelf + '"'), '-NoElevate')
-    foreach ($sw in @('Guard', 'NoGuard', 'NoFonts', 'NoChrome', 'NoLocation', 'AllowIpv6', 'SkipRestorePoint', 'InstallPython', 'KeepScript')) {
+    foreach ($sw in @('Guard', 'NoGuard', 'NoFonts', 'NoChrome', 'NoLocation', 'AllowIpv6', 'SkipRestorePoint', 'InstallPython', 'NoInstallPython', 'NoPause', 'KeepScript')) {
         if ([bool](Get-Variable -Name $sw -ValueOnly)) { $argList += ('-' + $sw) }
     }
-    if ($Python) { $argList += @('-Python', ('"' + $Python + '"')) }
+    foreach ($pair in @(@('Python', $Python), @('ClashGroup', $ClashGroup), @('ProxyPort', $ProxyPort), @('ClashController', $ClashController), @('ClashSecret', $ClashSecret))) {
+        if ($pair[1]) { $argList += @(('-' + $pair[0]), ('"' + ($pair[1] -replace '"', '') + '"')) }
+    }
     try {
         $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -Wait -PassThru
     } catch {
@@ -75,6 +86,12 @@ if (-not (Test-Admin)) {
     Remove-SelfScript
     exit $code
 }
+
+# 按参数覆盖 Clash 探测（不填则用内置的 auto 自动探测那台电脑的 Clash 配置）
+if ($ClashGroup) { $env:CLAUDE_ENV_CLASH_GROUP = $ClashGroup }
+if ($ProxyPort) { $env:CLAUDE_ENV_PROXY_PORT = $ProxyPort }
+if ($ClashController) { $env:CLAUDE_ENV_CLASH_CONTROLLER = $ClashController }
+if ($ClashSecret) { $env:CLAUDE_ENV_CLASH_SECRET = $ClashSecret }
 
 function Expand-Payload {
     param([string]$Destination)
@@ -142,12 +159,14 @@ try {
     Write-Host '==> [2/3] 检查 Python 运行环境'
     $py = Find-Python
     if (-not $py) {
-        $ans = ''
-        if ($InstallPython) { $ans = 'Y' }
-        elseif (-not [Console]::IsInputRedirected) { $ans = Read-Host '未检测到 Python 3.12，是否自动下载安装？（输入 Y 继续，其他键退出）' }
-        if ($ans -match '^[Yy]') { Install-PythonRuntime; $py = Find-Python }
+        if ($NoInstallPython) {
+            throw '未找到 Python 3.12。请先安装 Python 3.12，或去掉 -NoInstallPython 让脚本自动安装。'
+        }
+        Write-Host '未检测到 Python 3.12，自动下载安装（静默，约 1-2 分钟；可用 -NoInstallPython 关闭）...'
+        Install-PythonRuntime
+        $py = Find-Python
     }
-    if (-not $py) { throw '未找到 Python 3.12。请先安装 Python 3.12，或加 -InstallPython 让脚本自动安装。' }
+    if (-not $py) { throw '未找到 Python 3.12（自动安装后仍未找到）。请手动安装 Python 3.12 后重试。' }
     Write-Host ("使用 Python：{0}" -f $py)
 
     Write-Host '==> [3/3] 开始执行：系统还原点 → 依赖 → 自检 → 预检 → 应用 → 体检'
@@ -188,4 +207,7 @@ try {
     Remove-SelfScript
 }
 if ($exitCode -eq 0) { Write-Host '结果：成功（详见上方汇总）。' } else { Write-Host ("结果：失败（exit={0}，详见上方汇总）。" -f $exitCode) }
+if (-not $NoPause -and -not [Console]::IsInputRedirected) {
+    try { [void](Read-Host '按回车键退出') } catch {}
+}
 exit $exitCode

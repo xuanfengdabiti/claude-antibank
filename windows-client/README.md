@@ -221,16 +221,21 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -Guard          # 同时安装实时守护
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoChrome -NoFonts
-powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -InstallPython  # 没装 Python 时自动下载安装 3.12
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoInstallPython   # 没 Python 时不要自动装
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoPause          # 结束不等回车
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -SkipRestorePoint  # 跳过还原点（不推荐）
+
+# 换电脑时，如果那台电脑的 Clash 不是默认的「Claude 分组 / 7897 端口 / 自动探测」，按实际改：
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -ClashGroup Claude -ProxyPort 7897
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -ClashController 127.0.0.1:9097 -ClashSecret <secret>
 ```
 
 行为说明：
 
-- 目标机没有 Python 3.12 时会询问是否自动下载安装（`-InstallPython` 可跳过询问；`python.org` 官方安装包，静默安装）。
-- 运行结束会打印「执行结果汇总」（同 `setup.ps1`），逐项标 `[成功]` / `[失败]` / `[跳过]` / `[无需修改]` / `[已回滚]` / `[未执行]`。
+- 目标机没有 Python 3.12 时**默认自动下载安装**（`python.org` 官方安装包，静默安装；`-NoInstallPython` 可关闭）。
 - 还原点失败即中止、不做任何修改（与 `setup.ps1` 同一套 fail-closed 逻辑）；成功后会留下
   `%LOCALAPPDATA%\ClaudeEnvClient\restore-point.json` 与事务记录，可用 `rstrui.exe` 还原。
+- 结束时会停一下「按回车键退出」，方便看汇总（`-NoPause` 可跳过）；汇总里逐项标 `[成功]` / `[失败]` / `[跳过]` / `[无需修改]` / `[已回滚]` / `[未执行]`。
 - 结束时删除：临时解包目录 `%TEMP%\cec-ot-*`、脚本自身文件，以及 PowerShell 命令历史里提到该脚本的行；
   传 `-KeepScript` 可保留脚本（调试用）。
 - 加 `-Guard` 时守护脚本会复制到 `%ProgramData%\ClaudeEnvClient\guard`（计划任务需要长期存在的脚本，这部分不随临时目录删除）。
