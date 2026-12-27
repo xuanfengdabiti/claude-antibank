@@ -143,6 +143,33 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
 > 授权默认关闭（`client_config.json` 的 `requireLicense: false`）。要启用授权校验：
 > 把 `requireLicense` 改成 `true` 或设置环境变量 `CLAUDE_ENV_REQUIRE_LICENSE=1`，此时 `--apply` 才会校验许可证。
 
+### 执行结果汇总（每个配置项成功/失败一目了然）
+
+`setup.ps1`（以及一次性脚本）结束时都会打印这样一份汇总，哪步失败、哪个配置项没做成直接看这里：
+
+```text
+================ 执行结果汇总 ================
+[成功] 1. 系统还原点（备份）  序号 12，2026-12-27 16:20:00（出问题运行 scripts\restore-point.ps1 -Restore latest 或 rstrui.exe）
+[成功] 2. Python 依赖  已就绪（cryptography / fontTools）
+[成功] 3. 自检  版本 0.1.0，管理员=是
+[成功] 4. 只读预检  出口 GB，节点 CHENBO-DE-UK，分组 Claude，链路校验通过
+[成功] 5. 应用配置  事务 3f2a…（已提交）
+      [成功] 系统区域 → en-GB；时区 → Europe/London
+      [成功] 关闭真实定位并设置 GB 默认坐标
+      [无需修改] 生成并注册当前用户英文家族名字体副本（已是目标状态）
+      [成功] 写入 Chrome 持久策略并安装指定扩展
+      [提示] Chrome 扩展 ID 未配置：仅写入 Chrome 策略，不安装扩展。
+[跳过] 6. 实时守护  未安装（需要时加 -Guard 或运行 scripts\guard\install-guard.ps1）
+[成功] 7. 体检  已完成（详见上方体检输出）
+------------------------------------------------
+结果：全部成功。
+```
+
+失败时同样逐项标注：`[失败]`（附原因）、`[已回滚]`（已应用但随后按快照回滚）、`[未执行]`（前面失败所以没轮到），
+最后一行给出「结果：失败（哪几步）」，脚本退出码为 1。`main.py --apply` 直接运行时 JSON 里也带
+`summary` 字段（`items[].result` = `success` / `failed` / `rolled_back` / `not_run` / `unchanged`），
+在终端里还会把同样内容的汇总打印到 stderr（stdout 仍是纯 JSON）。
+
 ## 系统还原点（第一步备份 / 出问题一键还原）
 
 **脚本的第一步一定是创建系统还原点**，在修改任何系统设置之前完成；**创建失败就中止，不做任何修改**（fail-closed）。
@@ -201,6 +228,7 @@ powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -SkipRest
 行为说明：
 
 - 目标机没有 Python 3.12 时会询问是否自动下载安装（`-InstallPython` 可跳过询问；`python.org` 官方安装包，静默安装）。
+- 运行结束会打印「执行结果汇总」（同 `setup.ps1`），逐项标 `[成功]` / `[失败]` / `[跳过]` / `[无需修改]` / `[已回滚]` / `[未执行]`。
 - 还原点失败即中止、不做任何修改（与 `setup.ps1` 同一套 fail-closed 逻辑）；成功后会留下
   `%LOCALAPPDATA%\ClaudeEnvClient\restore-point.json` 与事务记录，可用 `rstrui.exe` 还原。
 - 结束时删除：临时解包目录 `%TEMP%\cec-ot-*`、脚本自身文件，以及 PowerShell 命令历史里提到该脚本的行；
@@ -331,7 +359,8 @@ cd windows-client
 
 覆盖：地区模板（GB 自动 / US 必须选时区 / 其它地区拒绝）、DPAPI 加解密、激活→刷新→停用全链路、篡改签名被拒、
 TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的计划生成、系统还原点（描述清洗、失败诊断、
-`CLAUDE_ENV_RESTORE_POINT_DONE` 复用 / `CLAUDE_ENV_SKIP_RESTORE_POINT` 跳过、`--apply` 在还原点失败时中止）。当前结果：27/27 通过（构建 venv 内）。
+`CLAUDE_ENV_RESTORE_POINT_DONE` 复用 / `CLAUDE_ENV_SKIP_RESTORE_POINT` 跳过、`--apply` 在还原点失败时中止）、
+应用结果汇总（已提交/已回滚/失败/未执行逐项判定）。当前结果：34/34 通过（构建 venv 内）。
 
 ## 故障排查
 

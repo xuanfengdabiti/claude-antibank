@@ -187,5 +187,5 @@ try {
     } catch {}
     Remove-SelfScript
 }
-if ($exitCode -eq 0) { Write-Host '全部完成。' } else { Write-Host ("未完成（exit={0}）。" -f $exitCode) }
+if ($exitCode -eq 0) { Write-Host '结果：成功（详见上方汇总）。' } else { Write-Host ("结果：失败（exit={0}，详见上方汇总）。" -f $exitCode) }
 exit $exitCode

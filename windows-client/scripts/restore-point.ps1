@@ -158,6 +158,21 @@ function New-RestorePoint {
         exit 1
     }
     Write-Host ("已创建系统还原点：序号={0} 时间={1} 描述={2}" -f $created.SequenceNumber, $created.ConvertToDateTime($created.CreationTime), $created.Description)
+    # 记录到 %LOCALAPPDATA%\ClaudeEnvClient\restore-point.json，供 setup 汇总 / --status / check 读取
+    try {
+        $stateDir = Join-Path $env:LOCALAPPDATA 'ClaudeEnvClient'
+        if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }
+        $info = [ordered]@{
+            created = $true
+            description = [string]$created.Description
+            sequenceNumber = $created.SequenceNumber
+            creationTime = [string]$created.CreationTime
+            createdLocal = $created.ConvertToDateTime($created.CreationTime).ToString('yyyy-MM-dd HH:mm:ss')
+            source = 'restore-point.ps1'
+            createdAt = (Get-Date).ToString('o')
+        }
+        [System.IO.File]::WriteAllText((Join-Path $stateDir 'restore-point.json'), ($info | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
 }
 
 function Show-RestorePoints {

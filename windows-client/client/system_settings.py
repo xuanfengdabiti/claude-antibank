@@ -149,6 +149,7 @@ $result = [ordered]@{
   description = '%DESC%'
   sequenceNumber = $null
   creationTime = ''
+  createdLocal = ''
   error = ''
   problems = @()
 }
@@ -223,6 +224,7 @@ try {
   $result.created = $true
   $result.sequenceNumber = $created.SequenceNumber
   $result.creationTime = [string]$created.CreationTime
+  $result.createdLocal = $created.ConvertToDateTime($created.CreationTime).ToString('yyyy-MM-dd HH:mm:ss')
   $result | ConvertTo-Json -Compress
   exit 0
 } catch {

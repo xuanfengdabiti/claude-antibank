@@ -31,6 +31,117 @@ def print_json(value) -> None:
         buffer.flush()
 
 
+def print_human(text: str) -> None:
+    """Print a human-readable summary to stderr (stdout stays pure JSON)."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:
+        stream.write(text + "\n")
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+STATUS_LABELS = {
+    "COMMITTED": "已提交",
+    "NO_CHANGES": "无需修改",
+    "ROLLED_BACK": "已按快照回滚",
+    "ROLLBACK_FAILED": "回滚失败",
+    "APPLYING": "应用中",
+    "PLANNED": "仅计划",
+}
+
+ITEM_RESULT_LABELS = {
+    "success": "成功",
+    "failed": "失败",
+    "rolled_back": "已回滚",
+    "not_run": "未执行",
+    "unchanged": "无需修改",
+}
+
+
+def build_apply_summary(plan: dict[str, Any] | None, state: dict[str, Any]) -> dict[str, Any]:
+    """Per-item outcome of an apply (or plan) for human-readable reporting."""
+    plan = plan or {}
+    status = str(state.get("status") or "")
+    errors = [str(item) for item in (state.get("errors") or [])]
+    completed_ops = {
+        str(entry.get("operation"))
+        for entry in (state.get("completed") or [])
+        if isinstance(entry, dict)
+    }
+    items: list[dict[str, Any]] = []
+    failed_marked = False
+    for raw in plan.get("items") or []:
+        operation = str(raw.get("operation") or "")
+        title = str(raw.get("title") or operation)
+        changed = bool(raw.get("changed"))
+        detail = ""
+        if not changed or status in ("NO_CHANGES", "PLANNED"):
+            result = "unchanged"
+            detail = "已是目标状态"
+        elif status == "COMMITTED":
+            if operation in completed_ops:
+                result = "success"
+            else:
+                result = "failed"
+                detail = errors[0] if errors else "未记录完成"
+        elif status in ("ROLLED_BACK", "ROLLBACK_FAILED"):
+            if operation in completed_ops:
+                result = "rolled_back"
+                detail = "已应用，随后按快照回滚"
+            elif not failed_marked:
+                result = "failed"
+                detail = errors[0] if errors else ""
+                failed_marked = True
+            else:
+                result = "not_run"
+        else:
+            result = "not_run"
+        items.append({
+            "operation": operation,
+            "title": title,
+            "changed": changed,
+            "result": result,
+            "detail": detail,
+        })
+    ok = status in ("COMMITTED", "NO_CHANGES", "PLANNED")
+    return {
+        "ok": ok,
+        "status": status,
+        "statusLabel": STATUS_LABELS.get(status, status or "未知"),
+        "transactionId": str(state.get("transactionId") or plan.get("transactionId") or ""),
+        "errors": errors,
+        "warnings": [str(item) for item in (plan.get("warnings") or [])],
+        "items": items,
+    }
+
+
+def format_apply_summary(summary: dict[str, Any], restore: dict[str, Any] | None = None) -> str:
+    lines: list[str] = ["---------- 应用结果 ----------"]
+    restore = restore or {}
+    if restore.get("created"):
+        seq = restore.get("sequenceNumber")
+        lines.append("系统还原点：已创建" + (f"（序号 {seq}）" if seq else ""))
+    elif restore.get("skipped"):
+        lines.append("系统还原点：已跳过")
+    for item in summary.get("items") or []:
+        label = ITEM_RESULT_LABELS.get(str(item.get("result")), str(item.get("result")))
+        detail = f"（{item['detail']}）" if item.get("detail") else ""
+        lines.append(f"  [{label}] {item.get('title')}{detail}")
+    for warning in summary.get("warnings") or []:
+        lines.append(f"  [提示] {warning}")
+    for error in summary.get("errors") or []:
+        lines.append(f"  [错误] {error}")
+    lines.append(f"总体：{summary.get('statusLabel')}（事务 {summary.get('transactionId') or '-'}）")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ClaudeEnvClient")
     parser.add_argument("--worker-plan", type=Path, help=argparse.SUPPRESS)
@@ -118,7 +229,9 @@ def _cmd_apply(args: argparse.Namespace, config, engine) -> int:
         return 1
     plan = engine.create_plan(current, args.country, args.us_timezone, _options(args), save=True)
     if plan.get("status") == "NO_CHANGES" or not plan.get("planPath"):
-        print_json({"ok": True, "stage": "plan", "restorePoint": restore, "plan": plan, "state": {"status": "NO_CHANGES"}})
+        summary = build_apply_summary(plan, {"status": "NO_CHANGES", "transactionId": plan.get("transactionId", "")})
+        print_json({"ok": True, "stage": "plan", "restorePoint": restore, "plan": plan,
+                    "state": {"status": "NO_CHANGES"}, "summary": summary})
         return 0
     plan_path = Path(plan["planPath"])
     if is_admin():
@@ -133,7 +246,11 @@ def _cmd_apply(args: argparse.Namespace, config, engine) -> int:
         state = read_json(plan_path.parent / "state.json", {}) or {}
         state["workerExitCode"] = exit_code
     ok = state.get("status") in ("COMMITTED", "NO_CHANGES")
-    print_json({"ok": ok, "stage": "apply", "restorePoint": restore, "plan": plan, "state": state})
+    summary = build_apply_summary(plan, state)
+    print_json({"ok": ok, "stage": "apply", "restorePoint": restore, "plan": plan,
+                "state": state, "summary": summary})
+    if sys.stdout is not None and getattr(sys.stdout, "isatty", lambda: False)():
+        print_human(format_apply_summary(summary, restore))
     return 0 if ok else 1
 
 
