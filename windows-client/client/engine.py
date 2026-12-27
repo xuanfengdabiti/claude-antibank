@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from pathlib import Path
@@ -28,6 +29,19 @@ from client.system_settings import (
 from client.util import atomic_write_json, current_user_sid, is_admin, iso_now, read_json
 
 TRANSACTION_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def restore_point_for_apply(transaction_id: str) -> dict[str, Any]:
+    """Decide whether apply_plan should create a restore point.
+
+    setup.ps1 / --apply create it as step 1 and set CLAUDE_ENV_RESTORE_POINT_DONE=1
+    so apply_plan reuses it; CLAUDE_ENV_SKIP_RESTORE_POINT=1 explicitly skips.
+    """
+    if os.environ.get("CLAUDE_ENV_RESTORE_POINT_DONE") == "1":
+        return {"created": True, "reused": True}
+    if os.environ.get("CLAUDE_ENV_SKIP_RESTORE_POINT") == "1":
+        return {"created": False, "skipped": True}
+    return create_restore_point(transaction_id)
 
 
 def _registry_matches(specs: list[dict[str, Any]]) -> bool:
@@ -178,7 +192,7 @@ class Engine:
                 self._save_state(directory, state)
                 return state
 
-            state["restorePoint"] = create_restore_point(plan["transactionId"])
+            state["restorePoint"] = restore_point_for_apply(plan["transactionId"])
             self._save_state(directory, state)
 
             if changed.get("system"):

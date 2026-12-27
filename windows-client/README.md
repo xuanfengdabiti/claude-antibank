@@ -30,8 +30,9 @@ windows-client/
 ├─ chrome-extension/       随客户端打包的扩展源码（manifest v3 + spoof.js）
 ├─ tools/pack_extension.py 用 Chrome 打包 CRX、算 Extension ID、生成 update.xml
 ├─ scripts/
-│  ├─ setup.ps1            一键：装依赖 → 自检 → 预检 → 应用（UAC）→ 可选安装守护 → 体检
-│  ├─ check.ps1            只读体检：客户端状态 + 守护任务/心跳/状态/防火墙规则/日志
+│  ├─ setup.ps1            一键（自动提权）：第 1 步先创建系统还原点 → 装依赖 → 自检 → 预检 → 应用 → 可选安装守护 → 体检
+│  ├─ restore-point.ps1    系统还原点：-Check 可用性 / -Create 创建 / -List 列出 / -Restore <序号|latest> 还原（会重启）
+│  ├─ check.ps1            只读体检：客户端状态 + 最近还原点 + 守护任务/心跳/状态/防火墙规则/日志
 │  └─ guard/
 │     ├─ claude-guard.ps1  实时守护（WMI 进程事件 + 网络事件 + Clash WebSocket + 防火墙封锁）
 │     ├─ guard-watchdog.ps1 心跳过期重启守护任务
@@ -95,7 +96,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 2. **1. 只读预检**：检查系统/Chrome/Clash 控制器；读取 `Claude` 分组当前节点，经代理访问 `claude.ai/cdn-cgi/trace` 得到出口国家，并校验连接快照里链路经过 `Claude` 分组。
 3. **2. 生成变更预览**：按出口国家生成地区模板（GB 固定 en-GB + Europe/London；US 必须手选时区），列出每个项目是否需要变更，不写系统。
 4. **3. 创建还原点并应用**：再次预检 → 写计划到 `%LOCALAPPDATA%\ClaudeEnvClient\transactions\<id>\plan.json` → UAC 提权 worker 执行：
-   （`requireLicense=true` 时）校验许可证 → 复核出口与链路 → `Checkpoint-Computer` 系统还原点 → 逐项应用并记录快照 → 全部校验通过才 `COMMITTED`；任一步失败按快照回滚。
+   （`requireLicense=true` 时）校验许可证 → 复核出口与链路 → **先创建系统还原点（失败即中止，不做任何修改）** → 逐项应用并记录快照 → 全部校验通过才 `COMMITTED`；任一步失败按快照回滚。
 5. **撤销最近配置**：按最近事务快照恢复系统区域/时区、定位注册表、IPv6、字体、Chrome 策略（不需要许可证）。
 
 命令行等价物：
@@ -103,7 +104,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```text
 main.py --preflight                         只读预检（JSON）
 main.py --dry-run [--no-chrome ...]         预检 + 计划预览（不落盘）
-main.py --apply [--no-chrome ...]           预检 → 计划 → 自动 UAC 应用（默认免授权）
+main.py --apply [--no-chrome ...]           先创建系统还原点 → 预检 → 计划 → 自动 UAC 应用（默认免授权）
+main.py --apply --skip-restore-point ...    跳过还原点（不推荐；仅用于系统还原不可用的机器）
 main.py --rollback [TRANSACTION]            回滚最近一次（或指定事务），自动 UAC
 main.py --status                            授权/最近事务/预检状态
 main.py --activate <CODE>                   在线激活（仅 requireLicense=true 时需要）
@@ -118,12 +120,13 @@ main.py --country US --us-timezone "Eastern Standard Time" ...   指定地区（
 
 ```powershell
 cd windows-client
-# 一键：装依赖 → 自检 → 预检 → 应用（弹 UAC）→ 可选安装守护 → 体检
+# 一键（自动提权）：第 1 步先创建系统还原点 → 装依赖 → 自检 → 预检 → 应用 → 可选安装守护 → 体检
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -Guard          # 同时安装实时守护
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -NoChrome -NoFonts
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -SkipRestorePoint  # 跳过还原点（不推荐）
 
-# 单独体检（客户端状态 + 守护任务/心跳/状态/防火墙规则/最近日志）
+# 单独体检（客户端状态 + 最近还原点 + 守护任务/心跳/状态/防火墙规则/最近日志）
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1
 
 # 直接用 CLI
@@ -137,6 +140,38 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
 
 > 授权默认关闭（`client_config.json` 的 `requireLicense: false`）。要启用授权校验：
 > 把 `requireLicense` 改成 `true` 或设置环境变量 `CLAUDE_ENV_REQUIRE_LICENSE=1`，此时 `--apply` 才会校验许可证。
+
+## 系统还原点（第一步备份 / 出问题一键还原）
+
+**脚本的第一步一定是创建系统还原点**，在修改任何系统设置之前完成；**创建失败就中止，不做任何修改**（fail-closed）。
+
+```powershell
+cd windows-client
+# 只检查这台机器能不能用系统还原（不修改任何东西）
+powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -Check
+# 手动创建一个还原点（会自动请求管理员）
+powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -Create -Description "before config"
+# 列出所有还原点
+powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -List
+# 还原到最新（或指定序号）：会二次确认并重启电脑
+powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -Restore latest
+powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -Restore 12 -Force   # 不询问
+# 也可以直接用 Windows 自带的“系统还原”界面
+rstrui.exe
+```
+
+细节：
+
+- 创建前会自动 `Enable-ComputerRestore C:\`（打开 C 盘系统保护）并把注册表
+  `SystemRestorePointCreationFrequency` 设为 `0`，绕过 Windows 默认「24 小时只允许一个还原点」的限制；
+  创建后会**校验新还原点确实出现在列表里**（最多等 40 秒），查不到也算失败。
+- 描述只用 ASCII 安全字符（`ClaudeEnvClient <事务号>`），避免中文描述在还原界面乱码。
+- `setup.ps1` 建好还原点后会把 `CLAUDE_ENV_RESTORE_POINT_DONE=1` 传给后续步骤，`--apply` 不会重复创建；
+  `--apply` 直接运行时也会先建还原点（记录在 `%LOCALAPPDATA%\ClaudeEnvClient\restore-point.json` 和事务 `state.json` 的 `restorePoint` 字段）。
+- 确需跳过：`setup.ps1 -SkipRestorePoint`、`main.py --apply --skip-restore-point`，
+  或环境变量 `CLAUDE_ENV_SKIP_RESTORE_POINT=1`（仅建议用于系统还原组件被精简的机器，例如部分精简版 / IoT 镜像）。
+- 如果机器上没有系统还原组件（缺 `srclient.dll`、`SystemRestoreProv` WMI 提供程序或 COM 类未注册、被组策略
+  `DisableSR=1` 禁用、系统盘剩余空间不足 1GB），`-Check` / `-Create` / `--apply` 都会给出具体诊断并中止。
 
 ## 实时守护（Windows，事件驱动 fail-closed）
 
@@ -259,7 +294,8 @@ cd windows-client
 ```
 
 覆盖：地区模板（GB 自动 / US 必须选时区 / 其它地区拒绝）、DPAPI 加解密、激活→刷新→停用全链路、篡改签名被拒、
-TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的计划生成。当前结果：12/12 通过（构建 venv 内）。
+TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的计划生成、系统还原点（描述清洗、失败诊断、
+`CLAUDE_ENV_RESTORE_POINT_DONE` 复用 / `CLAUDE_ENV_SKIP_RESTORE_POINT` 跳过、`--apply` 在还原点失败时中止）。当前结果：27/27 通过（构建 venv 内）。
 
 ## 故障排查
 
@@ -269,7 +305,8 @@ TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的
 | 授权服务起不来，`WinError 10013` | 端口被 Windows 保留（如 8765 落在 8726–8825 保留段）；已默认改 18765，或换 `--port` |
 | `无法连接 Clash 控制器` | Clash Verge 没开、外部控制器没开，或 `guardian.config.json` 里 secret 不对；可用 `CLAUDE_ENV_CLASH_CONTROLLER=127.0.0.1:9097` + `CLAUDE_ENV_CLASH_SECRET=...` 指定 |
 | `选择地区 XX 与实际出口 YY 不一致` | 出口国家与所选地区不符，先在 Clash 里切好节点，或目标地区选 AUTO |
-| `创建系统还原点失败` | 系统保护未开启，或 24h 内已创建过还原点（Windows 默认频率限制） |
+| `创建系统还原点失败` | 脚本第一步，失败即中止不做修改。先跑 `scripts\restore-point.ps1 -Check` 看诊断：①系统还原组件被精简/损坏（缺 `srclient.dll`、`SystemRestoreProv` 的 COM 类未注册，常见于精简版 / IoT 镜像，报 `Provider load failure`）→ 换正常 Windows 电脑，或确认风险后加 `-SkipRestorePoint` / `--skip-restore-point`；②组策略 `DisableSR=1` 禁用系统还原 → 在 `gpedit.msc` 关闭；③系统盘剩余空间不足 1GB → 清理磁盘；④`Checkpoint-Computer` 返回成功但 40 秒内查不到新还原点 → 打开「系统属性 → 系统保护」确认 C 盘保护已开启 |
+| 想回到配置前的状态 | 运行 `scripts\restore-point.ps1 -Restore latest`（或 `rstrui.exe` 选还原点，会重启）；只想撤销本软件的改动则用 `--rollback` |
 | `Chrome 扩展自动安装需要有效的 Extension ID` | 已改为非致命：未填 ID 时只写 Chrome 策略、跳过扩展安装；需要扩展时按上一节打包扩展并填写 ID |
 | 守护封锁后想恢复网络 | 管理员运行 `scripts\guard\unblock-guard.ps1`（停用任务 + 删除 ClaudeGuard 防火墙规则 + state=open）；或修好 Clash 后等健康复检自动解封 |
 | 应用后需要生效 | 系统区域/IPv6 需注销或重启；Chrome 需完全退出后重开 |
@@ -277,6 +314,8 @@ TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的
 ## 已知限制（下一版可做）
 
 - 仅 Windows；macOS 版本未开始。
+- 第一步的系统还原点依赖 Windows 自带的「系统还原」组件；精简版 / 部分 IoT 镜像把它删掉了（缺 `srclient.dll`、
+  `SystemRestoreProv` COM 类未注册），这类机器上脚本会按设计中止不做修改（需显式 `-SkipRestorePoint` 才继续）。
 - 未校验许可证 `features` 字段（目前只校验签名、设备、有效期）。
 - 字体克隆把 TTC 里多个字面统一改成同一英文家族名（如 `CEC Sans`），够用但不够精细。
 - GUI 未暴露 `chromeExtensionUpdateUrl`、`clashSecret` 等设置（改 `client_config.json` 或环境变量）。

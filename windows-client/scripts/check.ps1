@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 $scriptsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $appDir = Split-Path -Parent $scriptsDir
 $mainPy = Join-Path $appDir 'main.py'
@@ -27,6 +28,22 @@ if ($py) {
     if ($py -eq 'py') { & py -3 $mainPy --status } else { & $py $mainPy --status }
 } else {
     Write-Host '（未找到 Python，跳过客户端状态）'
+}
+
+Write-Host ''
+Write-Host '== 系统还原点（最近 3 个） =='
+try {
+    $points = @(Get-ComputerRestorePoint -ErrorAction Stop | Sort-Object SequenceNumber -Descending | Select-Object -First 3)
+    if ($points.Count -eq 0) {
+        Write-Host '（无还原点，或系统保护未开启）'
+    } else {
+        foreach ($rp in $points) {
+            Write-Host ("  #{0}  {1}  {2}" -f $rp.SequenceNumber, $rp.ConvertToDateTime($rp.CreationTime).ToString('yyyy-MM-dd HH:mm:ss'), $rp.Description)
+        }
+        Write-Host '  还原：scripts\restore-point.ps1 -Restore latest  或运行 rstrui.exe'
+    }
+} catch {
+    Write-Host ('（读取失败：' + $_.Exception.Message + '。系统还原组件可能不可用，运行 scripts\restore-point.ps1 -Check 查看诊断；非管理员也会读不到）')
 }
 
 Write-Host ''

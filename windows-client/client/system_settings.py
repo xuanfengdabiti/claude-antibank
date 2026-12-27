@@ -134,15 +134,133 @@ def restore_adapter_bindings(bindings: list[dict[str, Any]]) -> None:
             raise RuntimeError(f"恢复网卡 {item.get('name')} 的 IPv6 状态失败：" + (result.stderr or result.stdout).strip())
 
 
-def create_restore_point(transaction_id: str) -> dict[str, Any]:
-    description = f"ClaudeEnvClient {transaction_id}"
-    script = f"""
+def restore_point_description(tag: str) -> str:
+    """Build a safe restore point description (ASCII only, bounded length)."""
+    cleaned = "".join(ch for ch in str(tag or "") if ch.isascii() and (ch.isalnum() or ch in " -_."))
+    cleaned = cleaned.strip()[:60] or "pre-apply"
+    return f"ClaudeEnvClient {cleaned}"
+
+
+_RESTORE_POINT_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
-Enable-ComputerRestore -Drive ($env:SystemDrive + '\\') -ErrorAction Stop
-Checkpoint-Computer -Description '{description}' -RestorePointType 'APPLICATION_INSTALL' -ErrorAction Stop
-[ordered]@{{ created = $true; description = '{description}' }} | ConvertTo-Json -Compress
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$result = [ordered]@{
+  created = $false
+  description = '%DESC%'
+  sequenceNumber = $null
+  creationTime = ''
+  error = ''
+  problems = @()
+}
+$problems = New-Object System.Collections.Generic.List[string]
+$srKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+$policyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore'
+foreach ($key in @($policyKey, $srKey)) {
+  $props = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+  if ($null -ne $props) {
+    if (($props.PSObject.Properties.Name -contains 'DisableSR') -and ($props.DisableSR -eq 1)) {
+      $problems.Add("系统还原被注册表/组策略禁用（$key\DisableSR=1）")
+    }
+    if (($props.PSObject.Properties.Name -contains 'DisableConfig') -and ($props.DisableConfig -eq 1)) {
+      $problems.Add("系统保护配置被禁用（$key\DisableConfig=1）")
+    }
+  }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\srclient.dll'))) {
+  $problems.Add('缺少系统还原组件 srclient.dll（系统还原被精简或移除）')
+}
+$provider = $null
+try {
+  $provider = Get-CimInstance -Namespace root/default -ClassName __Win32Provider -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -eq 'SystemRestoreProv' } | Select-Object -First 1
+} catch {}
+if (-not $provider) {
+  $problems.Add('未注册 SystemRestore WMI 提供程序（SystemRestoreProv）')
+} elseif ($provider.Clsid -and (-not (Test-Path -LiteralPath ('HKLM:\SOFTWARE\Classes\CLSID\' + $provider.Clsid)))) {
+  $problems.Add("SystemRestore WMI 提供程序的 COM 类未注册（$($provider.Clsid)）")
+}
+try {
+  $driveInfo = Get-CimInstance -ClassName Win32_LogicalDisk -Filter ("DeviceID='" + $env:SystemDrive + "'") -ErrorAction SilentlyContinue
+  if ($driveInfo -and (($driveInfo.FreeSpace / 1GB) -lt 1)) {
+    $problems.Add(("系统盘可用空间不足 1GB（当前 {0:N1} GB）" -f ($driveInfo.FreeSpace / 1GB)))
+  }
+} catch {}
+$result.problems = @($problems)
+
+$hard = @($problems | Where-Object { $_ -match 'srclient\.dll|WMI 提供程序|COM 类' })
+if ($hard.Count -gt 0) {
+  $result.error = '系统还原组件缺失或未注册'
+  $result | ConvertTo-Json -Compress
+  exit 1
+}
+
+$drive = ($env:SystemDrive + '\')
+foreach ($svc in @('VSS', 'swprv')) { try { Start-Service -Name $svc -ErrorAction SilentlyContinue } catch {} }
+# Windows throttles Checkpoint-Computer to one restore point per 24h by default;
+# set the frequency to 0 so every run creates a fresh one.
+try {
+  if (-not (Test-Path -LiteralPath $srKey)) { New-Item -Path $srKey -Force | Out-Null }
+  New-ItemProperty -Path $srKey -Name 'SystemRestorePointCreationFrequency' -Value 0 -PropertyType DWord -Force | Out-Null
+} catch {}
+
+try {
+  $before = @(Get-ComputerRestorePoint -ErrorAction Stop | ForEach-Object { $_.SequenceNumber })
+  Enable-ComputerRestore -Drive $drive -ErrorAction Stop
+  Checkpoint-Computer -Description '%DESC%' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop
+  $created = $null
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Seconds 2
+    $all = @(Get-ComputerRestorePoint -ErrorAction Stop)
+    $created = $all | Where-Object { $before -notcontains $_.SequenceNumber } |
+      Sort-Object SequenceNumber -Descending | Select-Object -First 1
+    if ($created) { break }
+  }
+  if (-not $created) {
+    $result.error = 'Checkpoint-Computer 返回成功，但 40 秒内未查询到新还原点（系统保护可能未生效）'
+    $result | ConvertTo-Json -Compress
+    exit 1
+  }
+  $result.created = $true
+  $result.sequenceNumber = $created.SequenceNumber
+  $result.creationTime = [string]$created.CreationTime
+  $result | ConvertTo-Json -Compress
+  exit 0
+} catch {
+  $msg = $_.Exception.Message
+  if ($msg -match 'Provider load failure|0x80040154|0x80041013|not registered') {
+    $msg = $msg + '（系统还原 WMI 提供程序无法加载：组件缺失或未注册）'
+  }
+  $result.error = $msg
+  $result | ConvertTo-Json -Compress
+  exit 1
+}
 """
-    result = run_powershell(script, timeout=180)
-    if result.returncode != 0:
-        raise RuntimeError("创建系统还原点失败：" + (result.stderr or result.stdout).strip())
-    return json.loads(result.stdout.strip())
+
+
+def create_restore_point(transaction_id: str) -> dict[str, Any]:
+    """Create a Windows System Restore point (enables protection + lifts the
+    24h frequency limit first so the backup really happens every run).
+
+    Fails loudly when the machine has no usable System Restore component, and
+    verifies the new restore point really shows up before reporting success.
+    """
+    description = restore_point_description(transaction_id)
+    script = _RESTORE_POINT_SCRIPT.replace("%DESC%", description)
+    result = run_powershell(script, timeout=240)
+    stdout = (result.stdout or "").strip()
+    data: dict[str, Any] = {}
+    if stdout:
+        try:
+            data = json.loads(stdout.splitlines()[-1])
+        except ValueError:
+            data = {}
+    if result.returncode != 0 or not data.get("created"):
+        error = str(data.get("error") or (result.stderr or result.stdout or "").strip() or "未知错误")
+        problems = [str(item) for item in (data.get("problems") or [])]
+        detail = error
+        if problems:
+            detail += "；诊断：" + "；".join(problems)
+        raise RuntimeError("创建系统还原点失败：" + detail)
+    data["created"] = True
+    data["description"] = description
+    return data

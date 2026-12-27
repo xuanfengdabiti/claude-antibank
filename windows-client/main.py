@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +35,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ClaudeEnvClient")
     parser.add_argument("--worker-plan", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--worker-rollback", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-restore-point", help=argparse.SUPPRESS)
+    parser.add_argument("--restore-point-done", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--preflight", action="store_true", help="只读预检")
     parser.add_argument("--dry-run", action="store_true", help="预检 + 生成变更计划（不落盘、不修改）")
-    parser.add_argument("--apply", action="store_true", help="预检 → 计划 → 提权应用（免授权，除非配置要求）")
+    parser.add_argument("--apply", action="store_true", help="还原点 → 预检 → 计划 → 提权应用（免授权，除非配置要求）")
+    parser.add_argument("--skip-restore-point", action="store_true", help="跳过第一步的系统还原点（不推荐）")
     parser.add_argument("--rollback", nargs="?", const="latest", default=None, metavar="TRANSACTION",
                         help="回滚最近一次事务（或指定事务编号），自动提权")
     parser.add_argument("--status", action="store_true", help="查看当前状态（授权/最近事务/环境预检）")
@@ -61,10 +66,51 @@ def _options(args: argparse.Namespace) -> dict[str, bool]:
     }
 
 
+def _ensure_restore_point(args: argparse.Namespace, engine) -> dict[str, Any]:
+    """First step before any change: create a Windows System Restore point."""
+    from client.elevation import run_elevated
+    from client.system_settings import create_restore_point
+    from client.util import atomic_write_json, is_admin, read_json
+
+    if os.environ.get("CLAUDE_ENV_RESTORE_POINT_DONE") == "1":
+        return {"created": True, "reused": True}
+    if getattr(args, "skip_restore_point", False):
+        return {"created": False, "skipped": True}
+    tag = "pre-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+    try:
+        if is_admin():
+            data = create_restore_point(tag)
+            atomic_write_json(engine.root / "restore-point.json", data)
+            return data
+        exit_code = run_elevated(["--worker-restore-point", tag])
+        data = read_json(engine.root / "restore-point.json", {}) or {}
+        data["workerExitCode"] = exit_code
+        if exit_code != 0:
+            data["created"] = False
+            data.setdefault("error", f"提权创建还原点失败（exit={exit_code}）")
+        return data
+    except Exception as exc:  # noqa: BLE001
+        return {"created": False, "error": str(exc)}
+
+
 def _cmd_apply(args: argparse.Namespace, config, engine) -> int:
     from client.clash import preflight
     from client.elevation import run_elevated
     from client.util import is_admin, read_json
+
+    restore = _ensure_restore_point(args, engine)
+    if not restore.get("created") and not restore.get("skipped"):
+        print_json({
+            "ok": False,
+            "stage": "restore-point",
+            "restorePoint": restore,
+            "hint": "系统还原点创建失败，未做任何修改。修复系统保护后重试；确需跳过可加 --skip-restore-point（不推荐）。",
+        })
+        return 1
+    if restore.get("created"):
+        os.environ["CLAUDE_ENV_RESTORE_POINT_DONE"] = "1"
+    elif restore.get("skipped"):
+        os.environ["CLAUDE_ENV_SKIP_RESTORE_POINT"] = "1"
 
     current = preflight(config)
     if not current.get("ok") or not current.get("clash"):
@@ -72,17 +118,22 @@ def _cmd_apply(args: argparse.Namespace, config, engine) -> int:
         return 1
     plan = engine.create_plan(current, args.country, args.us_timezone, _options(args), save=True)
     if plan.get("status") == "NO_CHANGES" or not plan.get("planPath"):
-        print_json({"ok": True, "stage": "plan", "plan": plan, "state": {"status": "NO_CHANGES"}})
+        print_json({"ok": True, "stage": "plan", "restorePoint": restore, "plan": plan, "state": {"status": "NO_CHANGES"}})
         return 0
     plan_path = Path(plan["planPath"])
     if is_admin():
         state = engine.apply_plan(plan_path)
     else:
-        exit_code = run_elevated(["--worker-plan", str(plan_path)])
+        worker_args = ["--worker-plan", str(plan_path)]
+        if restore.get("created"):
+            worker_args.append("--restore-point-done")
+        elif restore.get("skipped"):
+            worker_args.append("--skip-restore-point")
+        exit_code = run_elevated(worker_args)
         state = read_json(plan_path.parent / "state.json", {}) or {}
         state["workerExitCode"] = exit_code
     ok = state.get("status") in ("COMMITTED", "NO_CHANGES")
-    print_json({"ok": ok, "stage": "apply", "plan": plan, "state": state})
+    print_json({"ok": ok, "stage": "apply", "restorePoint": restore, "plan": plan, "state": state})
     return 0 if ok else 1
 
 
@@ -126,6 +177,7 @@ def _cmd_status(config, engine) -> int:
         "license": license_status,
         "latestTransaction": transaction_id,
         "latestState": state.get("status"),
+        "lastRestorePoint": read_json(engine.root / "restore-point.json", None),
         "stateDir": str(engine.root),
         "preflight": {
             "ok": current.get("ok"),
@@ -148,6 +200,10 @@ def run_cli(args: argparse.Namespace) -> int:
     engine = Engine(config)
 
     if args.worker_plan:
+        if args.restore_point_done:
+            os.environ["CLAUDE_ENV_RESTORE_POINT_DONE"] = "1"
+        elif args.skip_restore_point:
+            os.environ["CLAUDE_ENV_SKIP_RESTORE_POINT"] = "1"
         result = engine.apply_plan(args.worker_plan.resolve())
         print_json(result)
         return 0 if result.get("status") in ("COMMITTED", "NO_CHANGES") else 1
@@ -155,6 +211,20 @@ def run_cli(args: argparse.Namespace) -> int:
         result = engine.rollback(args.worker_rollback)
         print_json(result)
         return 0 if result.get("status") == "ROLLED_BACK" else 1
+    if args.worker_restore_point:
+        from client.system_settings import create_restore_point
+        from client.util import atomic_write_json
+
+        try:
+            result = create_restore_point(args.worker_restore_point)
+        except Exception as exc:  # noqa: BLE001
+            result = {"created": False, "error": str(exc)}
+            atomic_write_json(engine.root / "restore-point.json", result)
+            print_json(result)
+            return 1
+        atomic_write_json(engine.root / "restore-point.json", result)
+        print_json(result)
+        return 0
     if args.activate:
         result = LicenseManager(config).activate(args.activate)
         print_json(result)
@@ -202,6 +272,7 @@ def main() -> int:
     cli_mode = any((
         args.worker_plan,
         args.worker_rollback,
+        args.worker_restore_point,
         args.activate,
         args.license_status,
         args.preflight,

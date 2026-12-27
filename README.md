@@ -8,7 +8,7 @@
 ├─ windows-client\          Windows 桌面客户端（tkinter GUI + CLI，PyInstaller 打包）
 │  ├─ client\               预检 / 地区模板 / 系统设置 / 字体克隆 / Chrome 策略 / 授权 / 事务引擎 / GUI
 │  ├─ server\               授权服务器（激活码签发、Ed25519 许可证、设备绑定、管理 CLI）
-│  ├─ scripts\              setup.ps1 / check.ps1 + guard\（实时守护、计划任务安装/卸载/解封）
+│  ├─ scripts\              setup.ps1（第 1 步先建系统还原点）/ restore-point.ps1 / check.ps1 + guard\（实时守护、计划任务安装/卸载/解封）
 │  ├─ chrome-extension\     随客户端分发的浏览器扩展源码（crx 已打包）
 │  ├─ tests\                单元测试
 │  ├─ build.ps1 / run_dev.ps1 / license_admin.ps1 / _venv.ps1
@@ -34,8 +34,10 @@ powershell -ExecutionPolicy Bypass -File .\run_dev.ps1            # 打开 GUI�
 powershell -ExecutionPolicy Bypass -File .\build.ps1              # 重新打包 dist\ClaudeEnvClient\ClaudeEnvClient.exe
 
 # 免授权一键脚本 + 实时守护（Windows 事件驱动，语义同 Linux cec watch）
-powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # 装依赖→自检→预检→应用→体检
-powershell -ExecutionPolicy Bypass -File scripts\check.ps1        # 客户端 + 守护体检
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # 先建系统还原点（失败即中止）→装依赖→自检→预检→应用→体检
+powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -Check   # 检查系统还原是否可用
+powershell -ExecutionPolicy Bypass -File scripts\restore-point.ps1 -Restore latest   # 还原到最新还原点（会重启）
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1        # 客户端 + 最近还原点 + 守护体检
 powershell -ExecutionPolicy Bypass -File scripts\guard\install-guard.ps1   # 安装计划任务守护（管理员）
 powershell -ExecutionPolicy Bypass -File scripts\guard\unblock-guard.ps1   # 一键解封（管理员）
 ```
