@@ -1,0 +1,70 @@
+﻿# check.ps1 — 只读体检：客户端状态 + 实时守护（计划任务/心跳/状态/防火墙规则/最近日志）。
+# 用法：powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+param(
+    [string]$Python = '',
+    [int]$LogLines = 12
+)
+
+$ErrorActionPreference = 'SilentlyContinue'
+$scriptsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$appDir = Split-Path -Parent $scriptsDir
+$mainPy = Join-Path $appDir 'main.py'
+
+function Find-Python {
+    if ($Python) { return $Python }
+    if ($env:CLAUDE_ENV_PYTHON) { return $env:CLAUDE_ENV_PYTHON }
+    $venv = Join-Path $env:LOCALAPPDATA 'ClaudeEnvClientBuild\venv\Scripts\python.exe'
+    if (Test-Path -LiteralPath $venv) { return $venv }
+    if (Get-Command py.exe -ErrorAction SilentlyContinue) { return 'py' }
+    $python = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($python) { return $python.Source }
+    return ''
+}
+
+Write-Host '== 客户端 =='
+$py = Find-Python
+if ($py) {
+    if ($py -eq 'py') { & py -3 $mainPy --status } else { & $py $mainPy --status }
+} else {
+    Write-Host '（未找到 Python，跳过客户端状态）'
+}
+
+Write-Host ''
+Write-Host '== 实时守护 =='
+$root = if ($env:CLAUDE_GUARD_ROOT) { $env:CLAUDE_GUARD_ROOT } else { Join-Path $env:ProgramData 'ClaudeEnvClient' }
+if (-not (Test-Path -LiteralPath (Join-Path $root 'guardian.config.json'))) {
+    $alt = Join-Path $env:LOCALAPPDATA 'ClaudeEnvClient'
+    if (Test-Path -LiteralPath (Join-Path $alt 'guardian.config.json')) { $root = $alt }
+}
+
+foreach ($name in @('ClaudeGuard', 'ClaudeGuard-Watchdog')) {
+    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if ($task) {
+        $info = Get-ScheduledTaskInfo -TaskName $name -ErrorAction SilentlyContinue
+        Write-Host ("任务 {0}: State={1} LastRun={2} LastResult={3}" -f $name, $task.State, $info.LastRunTime, $info.LastTaskResult)
+    } else {
+        Write-Host ("任务 {0}: 未安装" -f $name)
+    }
+}
+
+$stateFile = Join-Path $root 'logs\claude-guard.state'
+$hbFile = Join-Path $root 'logs\claude-guard.heartbeat'
+$logFile = Join-Path $root 'logs\claude-guard.log'
+if (Test-Path -LiteralPath $stateFile) { Write-Host ("状态: {0}" -f (Get-Content -LiteralPath $stateFile -Raw).Trim()) } else { Write-Host '状态: （无状态文件，视为 open）' }
+if (Test-Path -LiteralPath $hbFile) {
+    $age = ((Get-Date) - (Get-Item -LiteralPath $hbFile).LastWriteTime).TotalSeconds
+    Write-Host ("心跳: {0:N0}s 前" -f $age)
+} else {
+    Write-Host '心跳: 无（守护未运行过）'
+}
+
+$rules = @(Get-NetFirewallRule -Group 'ClaudeGuard' -ErrorAction SilentlyContinue)
+Write-Host ("防火墙规则（ClaudeGuard）: {0} 条" -f $rules.Count)
+foreach ($rule in $rules) {
+    Write-Host ("  - {0} [{1}]" -f $rule.DisplayName, $rule.Action)
+}
+
+if (Test-Path -LiteralPath $logFile) {
+    Write-Host '最近日志:'
+    Get-Content -LiteralPath $logFile -Tail $LogLines | ForEach-Object { Write-Host ("  " + $_) }
+}

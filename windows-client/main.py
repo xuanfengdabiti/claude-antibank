@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from client import __version__
 
@@ -32,8 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ClaudeEnvClient")
     parser.add_argument("--worker-plan", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--worker-rollback", help=argparse.SUPPRESS)
-    parser.add_argument("--preflight", action="store_true")
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--preflight", action="store_true", help="只读预检")
+    parser.add_argument("--dry-run", action="store_true", help="预检 + 生成变更计划（不落盘、不修改）")
+    parser.add_argument("--apply", action="store_true", help="预检 → 计划 → 提权应用（免授权，除非配置要求）")
+    parser.add_argument("--rollback", nargs="?", const="latest", default=None, metavar="TRANSACTION",
+                        help="回滚最近一次事务（或指定事务编号），自动提权")
+    parser.add_argument("--status", action="store_true", help="查看当前状态（授权/最近事务/环境预检）")
     parser.add_argument("--country", default="AUTO", choices=["AUTO", "GB", "US"])
     parser.add_argument("--us-timezone", default="")
     parser.add_argument("--activate")
@@ -44,6 +49,92 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-chrome", action="store_true")
     parser.add_argument("--no-location", action="store_true")
     return parser
+
+
+def _options(args: argparse.Namespace) -> dict[str, bool]:
+    return {
+        "system": True,
+        "location": not args.no_location,
+        "fonts": not args.no_fonts,
+        "chrome": not args.no_chrome,
+        "ipv6": args.allow_ipv6,
+    }
+
+
+def _cmd_apply(args: argparse.Namespace, config, engine) -> int:
+    from client.clash import preflight
+    from client.elevation import run_elevated
+    from client.util import is_admin, read_json
+
+    current = preflight(config)
+    if not current.get("ok") or not current.get("clash"):
+        print_json({"ok": False, "stage": "preflight", "preflight": current})
+        return 1
+    plan = engine.create_plan(current, args.country, args.us_timezone, _options(args), save=True)
+    if plan.get("status") == "NO_CHANGES" or not plan.get("planPath"):
+        print_json({"ok": True, "stage": "plan", "plan": plan, "state": {"status": "NO_CHANGES"}})
+        return 0
+    plan_path = Path(plan["planPath"])
+    if is_admin():
+        state = engine.apply_plan(plan_path)
+    else:
+        exit_code = run_elevated(["--worker-plan", str(plan_path)])
+        state = read_json(plan_path.parent / "state.json", {}) or {}
+        state["workerExitCode"] = exit_code
+    ok = state.get("status") in ("COMMITTED", "NO_CHANGES")
+    print_json({"ok": ok, "stage": "apply", "plan": plan, "state": state})
+    return 0 if ok else 1
+
+
+def _cmd_rollback(args: argparse.Namespace, config, engine) -> int:
+    from client.elevation import run_elevated
+    from client.util import is_admin, read_json
+
+    transaction_id = str(args.rollback or "latest")
+    if transaction_id in ("", "latest"):
+        transaction_id = engine.latest_transaction()
+    if is_admin():
+        state = engine.rollback(transaction_id)
+    else:
+        exit_code = run_elevated(["--worker-rollback", transaction_id])
+        state = read_json(engine.transactions / transaction_id / "state.json", {}) or {}
+        state["workerExitCode"] = exit_code
+    ok = state.get("status") == "ROLLED_BACK"
+    print_json({"ok": ok, "state": state})
+    return 0 if ok else 1
+
+
+def _cmd_status(config, engine) -> int:
+    from client import __version__
+    from client.clash import preflight
+    from client.licensing import LicenseManager
+    from client.util import is_admin, read_json
+
+    latest = read_json(engine.root / "latest.json", {}) or {}
+    transaction_id = str(latest.get("transactionId") or "")
+    state = read_json(engine.transactions / transaction_id / "state.json", {}) if transaction_id else {}
+    if config.require_license:
+        license_status: dict[str, Any] = LicenseManager(config).status(allow_network=False)
+    else:
+        license_status = {"state": "not_required"}
+    current = preflight(config)
+    print_json({
+        "ok": True,
+        "version": __version__,
+        "admin": is_admin(),
+        "requireLicense": config.require_license,
+        "license": license_status,
+        "latestTransaction": transaction_id,
+        "latestState": state.get("status"),
+        "stateDir": str(engine.root),
+        "preflight": {
+            "ok": current.get("ok"),
+            "error": current.get("error"),
+            "clash": current.get("clash"),
+            "extensionConfigured": current.get("extensionConfigured"),
+        },
+    })
+    return 0
 
 
 def run_cli(args: argparse.Namespace) -> int:
@@ -76,20 +167,27 @@ def run_cli(args: argparse.Namespace) -> int:
         return 0
     if args.dry_run:
         current = preflight(config)
-        plan = engine.create_plan(
-            current,
-            args.country,
-            args.us_timezone,
-            {"system": True, "location": not args.no_location, "fonts": not args.no_fonts, "chrome": not args.no_chrome, "ipv6": args.allow_ipv6},
-            save=False,
-        )
+        plan = engine.create_plan(current, args.country, args.us_timezone, _options(args), save=False)
         print_json({"preflight": current, "plan": plan})
         return 0
+    if args.apply:
+        return _cmd_apply(args, config, engine)
+    if args.rollback is not None:
+        return _cmd_rollback(args, config, engine)
+    if args.status:
+        return _cmd_status(config, engine)
     if args.self_test:
+        from client.util import is_admin
+
         print_json({
             "ok": True,
             "version": __version__,
-            "licenseState": LicenseManager(config).status(allow_network=False).get("state"),
+            "admin": is_admin(),
+            "requireLicense": config.require_license,
+            "licenseState": (
+                LicenseManager(config).status(allow_network=False).get("state")
+                if config.require_license else "not_required"
+            ),
             "fontSources": [str(path) for path in discover_sources()],
             "fontDestination": str(FontManager().font_dir),
             "python": sys.version,
@@ -108,6 +206,9 @@ def main() -> int:
         args.license_status,
         args.preflight,
         args.dry_run,
+        args.apply,
+        args.rollback is not None,
+        args.status,
         args.self_test,
     ))
     if not cli_mode:

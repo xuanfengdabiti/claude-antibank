@@ -8,7 +8,29 @@ set -u
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_common.sh"
 guard_require_cfg
 
-CTRL_HOST="$(guard_cfg controller 127.0.0.1:9097)"
+CTRL_RAW="$(guard_cfg controller auto)"
+resolve_ctrl() {
+  local value="$1"
+  case "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" in
+    ""|auto)
+      local resolved
+      resolved="$(PYTHONPATH="$GUARD_ROOT${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY' 2>/dev/null || true
+from cec_linux.clash import ClashClient
+from cec_linux.config import ClientConfig
+print(ClashClient.discover(ClientConfig.load()).controller)
+PY
+)"
+      if [ -n "$resolved" ]; then printf '%s' "$resolved"; else printf '127.0.0.1:9097'; fi
+      ;;
+    *) printf '%s' "$value" ;;
+  esac
+}
+CTRL_HOST="$(resolve_ctrl "$CTRL_RAW")"
+CTRL_SOCK=""; CTRL_BASE="http://$CTRL_HOST"
+case "$CTRL_HOST" in
+  unix://*) CTRL_SOCK="${CTRL_HOST#unix://}"; CTRL_BASE="http://localhost" ;;
+esac
+curl_ctrl() { if [ -n "$CTRL_SOCK" ]; then curl --unix-socket "$CTRL_SOCK" "$@"; else curl "$@"; fi; }
 SECRET="$(guard_cfg secret "")"
 GROUP="$(guard_cfg group Claude)"
 PROXY_PORT="$(guard_cfg proxyPort 7897)"
@@ -20,8 +42,11 @@ EXIT_PORT="$(guard_cfg exitEndpointPort "")"
 POLL_SEC="$(guard_cfg pollSec 2)"
 OK_THRESHOLD="$(guard_cfg okThreshold 2)"
 FAIL_THRESHOLD="$(guard_cfg failThreshold 2)"
-STRICT_NETWORK="$(guard_cfg strictNetwork false)"
-REQUIRE_TUN="$(guard_cfg requireTun true)"
+STRICT_NETWORK="$(guard_cfg strictNetwork true)"
+REQUIRE_TUN="$(guard_cfg requireTun false)"
+ALLOW_ROOT="$(guard_cfg allowRoot false)"
+BLOCK_MODE="$(guard_cfg blockMode dest)"
+BLOCK_CIDRS="$(guard_cfg blockCidrs '160.79.104.0/21,2607:6bc0::/32')"
 TRACE_TIMEOUT="$(guard_cfg traceTimeoutSec 3)"
 DRY="${CLAUDE_GUARD_DRY:-0}"
 
@@ -39,9 +64,9 @@ fi
 echo $$ > "$LOCKDIR/pid"; trap 'block_off 2>/dev/null || true; rm -rf "$LOCKDIR"' EXIT INT TERM
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
-api() { curl -fsS --max-time "${2:-1}" -H "Authorization: Bearer $SECRET" "http://$CTRL_HOST$1" 2>/dev/null; }
+api() { curl_ctrl -fsS --max-time "${2:-1}" -H "Authorization: Bearer $SECRET" "$CTRL_BASE$1" 2>/dev/null; }
 mode_now() { api /configs 2 | sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1; }
-fix_mode() { curl -fsS --max-time 2 -X PATCH -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' -d '{"mode":"rule"}' "http://$CTRL_HOST/configs" >/dev/null 2>&1; }
+fix_mode() { curl_ctrl -fsS --max-time 2 -X PATCH -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' -d '{"mode":"rule"}' "$CTRL_BASE/configs" >/dev/null 2>&1; }
 port_ok() { (exec 3<>"/dev/tcp/127.0.0.1/$PROXY_PORT") 2>/dev/null; }
 claude_running() { guard_claude_running; }
 tun_ok() {
@@ -56,10 +81,11 @@ tun_ok() {
 trace_loc() { curl -fsS --max-time "$TRACE_TIMEOUT" -x "http://127.0.0.1:$PROXY_PORT" https://claude.ai/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p' | tr -d '\r'; }
 
 nft_ruleset() {
-  # 仅阻断已解析的 Anthropic 目的地址，且放行 root（mihomo）与 lo；绝不整机 drop。
-  local ips4 ips6 host ip
+  # dest 模式：仅阻断 Anthropic 目的地址（解析结果 + 静态 CIDR），lo/exit 端点放行；
+  # full 模式：非 root 全部出站 drop（root/mihomo 仍放行以便恢复校验）。
+  local ips4 ips6 host ip cidr
   ips4=""; ips6=""
-  for host in claude.ai anthropic.com claude.com claudeusercontent.com; do
+  for host in claude.ai api.anthropic.com claude.com claudeusercontent.com; do
     for ip in $(getent ahosts "$host" 2>/dev/null | awk '{print $1}' | sort -u); do
       case "$ip" in
         *:*) ips6="${ips6:+$ips6, }$ip" ;;
@@ -67,17 +93,30 @@ nft_ruleset() {
       esac
     done
   done
+  for cidr in $(printf '%s' "$BLOCK_CIDRS" | tr ',' ' '); do
+    case "$cidr" in
+      *:*) ips6="${ips6:+$ips6, }$cidr" ;;
+      *) ips4="${ips4:+$ips4, }$cidr" ;;
+    esac
+  done
   echo "table inet claude_guard {"
   echo "  chain output {"
   echo "    type filter hook output priority 0; policy accept;"
   echo '    oifname "lo" accept'
   if [ -n "$EXIT_IP" ] && [ -n "$EXIT_PORT" ]; then
-    echo "    ip daddr $EXIT_IP tcp dport $EXIT_PORT accept"
-    echo "    ip daddr $EXIT_IP udp dport $EXIT_PORT accept"
+    case "$EXIT_IP" in
+      *:*) echo "    ip6 daddr $EXIT_IP tcp dport $EXIT_PORT accept"; echo "    ip6 daddr $EXIT_IP udp dport $EXIT_PORT accept" ;;
+      *) echo "    ip daddr $EXIT_IP tcp dport $EXIT_PORT accept"; echo "    ip daddr $EXIT_IP udp dport $EXIT_PORT accept" ;;
+    esac
   fi
-  echo "    meta skuid 0 accept"
-  [ -n "$ips4" ] && echo "    ip daddr { $ips4 } counter drop"
-  [ -n "$ips6" ] && echo "    ip6 daddr { $ips6 } counter drop"
+  if [ "$BLOCK_MODE" = "full" ]; then
+    echo "    meta skuid 0 accept"
+    echo "    counter drop"
+  else
+    [ "$ALLOW_ROOT" = "true" ] && echo "    meta skuid 0 accept"
+    [ -n "$ips4" ] && echo "    ip daddr { $ips4 } counter drop"
+    [ -n "$ips6" ] && echo "    ip6 daddr { $ips6 } counter drop"
+  fi
   echo "  }"
   echo "}"
 }

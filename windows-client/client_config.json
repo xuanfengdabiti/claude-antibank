@@ -9,5 +9,6 @@
   "chromeExtensionId": "REPLACE_WITH_EXTENSION_ID",
   "chromeExtensionUpdateUrl": "https://clients2.google.com/service/update2/crx",
   "offlineGraceHours": 168,
-  "requestTimeoutSec": 10
+  "requestTimeoutSec": 10,
+  "requireLicense": false
 }

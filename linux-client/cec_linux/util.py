@@ -106,6 +106,16 @@ def sysroot() -> Path:
     return Path(value)
 
 
+def chown_if_root(path: Path, uid: int | None, gid: int = -1) -> None:
+    """Chown only when running as root on POSIX (no-op on Windows dev hosts)."""
+    if uid is None or not is_root() or not hasattr(os, "chown"):
+        return
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        pass
+
+
 def chown_tree(path: Path, uid: int | None) -> None:
     if uid is None or not hasattr(os, "chown"):
         return

@@ -30,7 +30,7 @@ linux-client/
 │  ├─ setup.sh                 Linux 一键配置（安装 → self-test → preflight → apply --full）
 │  ├─ check.sh                    一键只读体检（PASS/WARN/FAIL）
 │  └─ guard/                      守护（事件驱动 cec_linux/watcher.py + 旧轮询 guard.sh / block.sh / watchdog.sh / systemd 单元）
-└─ tests/test_linux_cli.py    72 个单元测试（unittest）
+└─ tests/test_linux_cli.py    78 个单元测试（unittest）
 ```
 
 ## 依赖
@@ -204,17 +204,17 @@ cec deactivate
 | 模式 | `mode != rule`（先自动 PATCH 回 `rule`，0.4s 后复检仍不对 → 计数，达 `failThreshold` 封锁） |
 | 代理端口 | `127.0.0.1:<proxyPort>` 关闭 |
 | TUN | 未启用（`requireTun=true` 时） |
-| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 默认只记录（`strictNetwork=false`，指南 §4.2）；`strictNetwork=true` 为旧版 fail-closed，按 `failThreshold` 连续计数后封锁 |
+| 出口 trace | 经代理访问 `claude.ai/cdn-cgi/trace`：`loc != expectCountry` → **立即**封锁；失败/超时/无 `loc` 默认按 `failThreshold` 连续计数后封锁（`strictNetwork=true`，fail-closed）；显式设 `strictNetwork=false` 才退回只记录（指南 §4.2） |
 
-- 封锁动作（**目的地址级，不是整机断网**）：先 `kill -9` 所有被守护 PID（含进程树），再解析 Anthropic 域名（`getent` + 直连公共 DNS，覆盖 Clash fake-IP 198.18.0.0/15）得到目的地址，在 `table inet claude_guard` 中仅对**非 root 进程 → 这些地址**出站 `drop`；`lo`、root（mihomo/系统）与 `exitEndpointIp:exitEndpointPort` 始终放行。解析不到 Anthropic 地址时**只杀进程、不加 drop 规则**，绝不回退到整机封锁。写 `logs/claude-guard.state=blocked`。
+- 封锁动作（**目的地址级，不是整机断网**）：先 `SIGTERM`→`SIGKILL` 所有被守护 PID（含进程树），再解析 Anthropic 域名（`getent` + 直连公共 DNS 兜底，总时限 `resolveTimeoutSec` 默认 2s，覆盖 Clash fake-IP 198.18.0.0/15）得到目的地址，在 `table inet claude_guard` 中仅对**这些目的地址（解析结果 + 静态 CIDR `160.79.104.0/21`、`2607:6bc0::/32`）**出站 `drop`；`lo` 与 `exitEndpointIp:exitEndpointPort` 始终放行，root 默认**不放行**（`allowRoot=false`，防止 sudo 绕过；需要时显式打开）。`blockMode: "full"` 可切到「非 root 全部出站 drop」的整机封锁（root/mihomo 仍放行以便恢复校验）。即使解析失败，静态 CIDR 仍会生效。写 `logs/claude-guard.state=blocked`。
 - 解封：健康校验连续通过 `okThreshold`（默认 2）次后删除 nft 表、`state=open`。封锁态下每 `blockedRecheckSec`（默认 3s）复检一次，恢复即通。
-- **自恢复保障**：
-  - 未「武装」（armed）前不封锁：守护启动后需先有一次健康校验通过才进入强制状态；Clash 未就绪/控制器失联/链路刚断时只记录并 0.5s 重试，**不会**把没网的机器锁死。
-  - 退出即解除：`SIGTERM/SIGINT`、`systemctl stop`、异常崩溃都会在 `finally` 中删除 nft 表并置 `state=open`；启动时也会先清掉上次残留的表/状态（随后若被守护进程在跑且不健康会立即重新武装并封锁）。
-  - root 始终放行，mihomo 能继续拨出口，封锁后可自动恢复。
-- 无被守护进程运行且未封锁时不做任何校验（空闲零开销，不空转）。
-- 调试：`sudo cec watch --dry`（只记录不杀不封）、`cec watch --once`（只读体检：被守护进程 / 健康 / WebSocket 连通性）。
-- **一键恢复网络**：`bash scripts/guard/unblock-network.sh`（或桌面「恢复网络配置」）先停/禁用守护与 watchdog、删除 `claude_guard` 表、置 `state=open`，再按最近快照恢复网络配置。见下「网络备份与恢复」。
+- **fail-closed 语义**：
+  - 只要有被守护进程在跑（或已处于 blocked），就必须通过健康校验，否则封锁：没有「武装前宽限期」。Clash 未就绪 / 控制器失联 / 链路断开 / WebSocket 断开超时 / 拨号失败都按此处理。
+  - 退出不清表：`SIGTERM/SIGINT`、`systemctl stop`、异常崩溃时**保留**已有封锁与 `state=blocked`；下次启动若仍是 `blocked` 会立即重新下发 nft 规则。要解除封锁：等健康复检连续通过 `okThreshold` 次自动解封，或显式运行 `unblock-network.sh`。
+  - 无被守护进程运行且未封锁时不做任何校验、也不会封锁（空闲机器不会被锁；空闲零开销）。
+  - root（mihomo/系统）与 `lo`、exit 端点始终放行，封锁后 mihomo 仍能拨出口，恢复校验可通过。
+- 调试：`sudo cec watch --dry`（只记录不杀不封）、`cec watch --once`（只读体检：被守护进程 / 健康 / WebSocket 连通性；trace 超时且 `strictNetwork=false` 时按通过处理）。
+- **一键恢复网络**：`bash scripts/guard/unblock-network.sh` 先停/禁用守护与 watchdog、删除 `claude_guard` 表、置 `state=open`；**默认不改系统网络文件**，需要按快照恢复网络配置时加 `--restore`（`--full` 一并恢复 DNS/sysctl）。见下「网络备份与恢复」。
 - **安全启停（带备份/回滚）**：`bash scripts/guard/guard-control.sh start|stop|status`。`start` 先跑只读体检，Clash/网络未就绪就拒绝启动；启动前备份网络，启动失败自动回滚到未启用状态；`stop` 前也备份并清掉 `claude_guard` 表。
 
 ### 安装与文件
@@ -231,7 +231,7 @@ sudo cec watch --dry                           # 前台试跑，只记录
 - `guard.sh` + `block.sh`：旧轮询兜底实现（`pollSec` 轮询），仅在不想用事件守护时手动运行；`block.sh` 也可被外部事件脚本调用。
 - `watchdog.sh`：心跳（`logs/claude-guard.heartbeat`，守护每 2s 刷新）超过 `watchdogGuardSec`（45s）→ `systemctl restart claude-guard`。
 - `systemd/`：`claude-guard.service`（事件守护）、`claude-guard-watchdog.service/.timer`（模板 `@INSTALL_DIR@` 由安装脚本替换）。
-- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/failThreshold/okThreshold/traceTimeoutSec/traceMinIntervalSec/dialFailWindowSec/dialFailThreshold/wsDeadSec/wsReconnectSec/blockedRecheckSec/reconcileSec/exitEndpointIp/exitEndpointPort`（`pollSec` 仅旧轮询脚本使用；`strictNetwork` 默认 `false`，trace 超时只记录，真实断网/拨号失败/WS 断开仍 fail-closed）。
+- `guardian.config.example.json`：`controller/secret/group/proxyPort/expectCountry/claudeProcs/claudeCmdPatterns/clientProcs/strictNetwork/requireTun/allowRoot/blockMode/blockCidrs/resolveTimeoutSec/failThreshold/okThreshold/traceTimeoutSec/traceMinIntervalSec/dialFailWindowSec/dialFailThreshold/wsDeadSec/wsReconnectSec/blockedRecheckSec/reconcileSec/exitEndpointIp/exitEndpointPort`（`pollSec` 仅旧轮询脚本使用；`strictNetwork` 默认 `true`、`requireTun` 默认 `false`、`allowRoot` 默认 `false`、`blockMode` 默认 `dest`）。
 
 > 封锁是**目的地址级**的（见上）；`exitEndpointIp/exitEndpointPort` 留空时仍放行 root 与 `lo`，不会断掉整机。proc connector 需要 root（`CAP_NET_ADMIN`）与内核 `CONFIG_PROC_EVENTS`（Ubuntu/Debian 通用内核默认开启）；不可用时自动退回对账扫描并在日志说明。
 
@@ -243,18 +243,19 @@ sudo cec watch --dry                           # 前台试跑，只记录
 # 备份当前正常网络（一次一份，latest 指向最近）
 bash scripts/guard/backup-network.sh
 # 一键恢复（先停守护/删 claude_guard，再按快照恢复；--full 一并恢复 DNS/NetworkManager/sysctl）
-bash scripts/guard/unblock-network.sh            # 也可用桌面「恢复网络配置」
-bash scripts/guard/unblock-network.sh --full
+bash scripts/guard/unblock-network.sh            # 只解封：停守护 + 删 nft 表 + state=open（不动系统文件）
+bash scripts/guard/unblock-network.sh --restore  # 解封 + 按快照恢复 netplan/NetworkManager/hosts
+bash scripts/guard/unblock-network.sh --full     # 解封 + 恢复 DNS/sysctl/resolv.conf
 ```
 
 - 快照位置：`~/.local/share/claude-net-backup/<时间戳>/`（`latest` 软链），含 nft/iptables、ip addr/route/rule、netplan、NetworkManager、resolved、hosts、IPv6 sysctl、代理环境文件。
 - 恢复前自动生成 `pre-restore-<时间戳>/` 快照，任何时候都能用 `--restore-snapshot <目录>` 回到那一步。
-- 桌面快捷方式：`~/Desktop/恢复网络配置.desktop`（点一下即恢复，弹出授权框）；`卸载守护` 用 `bash scripts/guard/uninstall-guard.sh`（同样先删表、放行网络）。
+- 卸载守护：`bash scripts/guard/uninstall-guard.sh`（先删表、放行网络）；需要桌面图标可自行创建启动器执行 `bash scripts/guard/unblock-network.sh`。
 
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 72 tests：regions/config/system/clash_align/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
+python3 -m unittest discover -s tests -v   # 78 tests：regions/config/system/clash_align/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
 ```
 
 ## Linux 与 Windows 版的差异（有意为之）

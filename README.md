@@ -8,14 +8,15 @@
 ├─ windows-client\          Windows 桌面客户端（tkinter GUI + CLI，PyInstaller 打包）
 │  ├─ client\               预检 / 地区模板 / 系统设置 / 字体克隆 / Chrome 策略 / 授权 / 事务引擎 / GUI
 │  ├─ server\               授权服务器（激活码签发、Ed25519 许可证、设备绑定、管理 CLI）
+│  ├─ scripts\              setup.ps1 / check.ps1 + guard\（实时守护、计划任务安装/卸载/解封）
 │  ├─ chrome-extension\     随客户端分发的浏览器扩展源码（crx 已打包）
 │  ├─ tests\                单元测试
 │  ├─ build.ps1 / run_dev.ps1 / license_admin.ps1 / _venv.ps1
-│  └─ README.md             构建 / 授权 / 扩展打包 / 故障排查
+│  └─ README.md             构建 / 授权 / 扩展打包 / 实时守护 / 故障排查
 ├─ linux-client\            Linux 命令行版 cec（纯 Python 3 + bash 脚本，无需打包）
 │  ├─ cec_linux\            地区模板 / Clash 预检 / 时区语言 / IPv6 / 字体克隆 / Chrome&Firefox 策略 / 授权 / 事务引擎 / 日志 / 诊断
 │  ├─ scripts\              install.sh / uninstall.sh / check.sh + guard\（守护脚本与 systemd 单元）
-│  ├─ tests\                单元测试（72 个）
+│  ├─ tests\                单元测试（78 个）
 │  └─ README.md             用法 / apply 改什么 / 回滚 / 日志与诊断 / 守护 / 故障排查
 └─ docs\
    └─ 跨平台防封环境改造指导.md   设计手册（信号模型 / 六条不变量 / 三平台适配 / 验收 / 回滚）
@@ -28,9 +29,15 @@
 ```powershell
 cd windows-client
 powershell -ExecutionPolicy Bypass -File .\run_dev.ps1 --preflight
-powershell -ExecutionPolicy Bypass -File .\run_dev.ps1 --activate CEC-XXXXX-XXXXX-XXXXX-XXXXX
-powershell -ExecutionPolicy Bypass -File .\run_dev.ps1            # 打开 GUI（只填授权码 + 登录）
+powershell -ExecutionPolicy Bypass -File .\run_dev.ps1 --apply      # 免授权直接应用（自动 UAC）
+powershell -ExecutionPolicy Bypass -File .\run_dev.ps1            # 打开 GUI（只填授权码 + 登录；requireLicense=false 时无需登录）
 powershell -ExecutionPolicy Bypass -File .\build.ps1              # 重新打包 dist\ClaudeEnvClient\ClaudeEnvClient.exe
+
+# 免授权一键脚本 + 实时守护（Windows 事件驱动，语义同 Linux cec watch）
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1        # 装依赖→自检→预检→应用→体检
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1        # 客户端 + 守护体检
+powershell -ExecutionPolicy Bypass -File scripts\guard\install-guard.ps1   # 安装计划任务守护（管理员）
+powershell -ExecutionPolicy Bypass -File scripts\guard\unblock-guard.ps1   # 一键解封（管理员）
 ```
 
 > GUI 授权区只有「授权码 + 登录」，授权服务器地址内置（`https://new.chenbo.cc:18443`），用户级配置不能覆盖；输入框默认掩码，可点「显示」查看，登录后自动清空并清理剪贴板。

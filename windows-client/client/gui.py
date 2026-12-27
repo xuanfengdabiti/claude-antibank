@@ -417,11 +417,15 @@ class ClientWindow(tk.Tk):
         )
         if not confirmed:
             return
+        if not getattr(self.config_data, "require_license", False):
+            # License is optional (default off): apply directly without activation.
+            self._apply_authorized({"state": "not_required"}, plan)
+            return
         manager = LicenseManager(self.config_data)
         self.run_async(lambda: manager.status(allow_network=True), lambda status: self._apply_authorized(status, plan), "正在确认授权...")
 
     def _apply_authorized(self, status: dict[str, Any], plan: dict[str, Any]) -> None:
-        if status.get("state") not in ("active", "offline_grace"):
+        if status.get("state") not in ("active", "offline_grace", "not_required"):
             messagebox.showerror("授权不可用", "当前许可证不能执行新的配置。", parent=self)
             return
 

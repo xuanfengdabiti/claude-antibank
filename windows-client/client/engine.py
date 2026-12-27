@@ -75,8 +75,11 @@ class Engine:
         profile = get_region(selected_country, us_timezone)
         opts = {"system": True, "location": True, "ipv6": False, "fonts": True, "chrome": True}
         opts.update(options or {})
+        warnings: list[str] = []
         if opts["chrome"] and not self.config.extension_id_valid():
-            raise ValueError("Chrome 扩展自动安装需要有效的 Extension ID；请先在配置中填写。")
+            # No hard failure: the Chrome policies are still applied, only the
+            # extension forcelist is skipped until an Extension ID is set.
+            warnings.append("Chrome 扩展 ID 未配置：仅写入 Chrome 策略，不安装扩展。")
         if opts["fonts"] and os_not_windows():
             raise RuntimeError("字体模块仅支持 Windows。")
 
@@ -111,6 +114,7 @@ class Engine:
                 "currentNode": observed["currentNode"],
             },
             "items": [item.to_dict() for item in items],
+            "warnings": warnings,
             "status": "PLANNED",
         }
         plan["changed"] = any(item["changed"] for item in plan["items"])
@@ -155,10 +159,12 @@ class Engine:
         profile = self._profile(plan)
 
         try:
-            from client.licensing import LicenseManager
-            license_status = LicenseManager(self.config).status(allow_network=True)
-            if license_status.get("state") not in ("active", "offline_grace"):
-                raise RuntimeError("许可证当前不可用于新的配置。")
+            license_status: dict[str, Any] = {"state": "not_required"}
+            if self.config.require_license:
+                from client.licensing import LicenseManager
+                license_status = LicenseManager(self.config).status(allow_network=True)
+                if license_status.get("state") not in ("active", "offline_grace"):
+                    raise RuntimeError("许可证当前不可用于新的配置。")
 
             clash = ClashClient.discover(self.config).probe()
             if clash["country"] != profile.country or clash["group"] != plan["expected"]["group"]:

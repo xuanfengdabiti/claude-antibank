@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from cec_linux.logs import get_logger
-from cec_linux.util import atomic_write_text, read_text, run, sysroot, user_home, user_uid, which
+from cec_linux.util import atomic_write_text, chown_if_root, read_text, run, sysroot, user_home, user_uid, which
 
 log = get_logger("fonts")
 
@@ -287,8 +287,7 @@ class FontManager:
                     descriptions = clone_font(source, destination, family)
                     try:
                         uid = user_uid()
-                        if uid is not None and os.geteuid() == 0:
-                            os.chown(destination, uid, -1)
+                        chown_if_root(destination, uid)
                     except OSError:
                         pass
                 else:
@@ -396,8 +395,7 @@ def apply_fontconfig(home: Path | None = None) -> dict[str, Any]:
     backup = {"path": str(path), "exists": path.exists(), "text": read_text(path)}
     atomic_write_text(path, build_fontconfig_conf(sources), mode=0o644)
     try:
-        if os.geteuid() == 0:
-            os.chown(path, (home or user_home()).stat().st_uid, -1)
+        chown_if_root(path, (home or user_home()).stat().st_uid)
     except OSError:
         pass
     _fc_cache()

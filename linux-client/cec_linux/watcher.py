@@ -91,7 +91,20 @@ SELF_CMD_MARKERS = (
     "cec diagnose",
     "cec watch",
 )
-ANTHROPIC_HOSTS = ("claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com")
+ANTHROPIC_HOSTS = (
+    "claude.ai",
+    "anthropic.com",
+    "claude.com",
+    "claudeusercontent.com",
+    "clau.de",
+    "claudemcpclient.com",
+    "claudemcpcontent.com",
+    "anthropic.auth0.com",
+)
+# Hosts actually resolved for the destination block.  The static CIDRs below
+# cover the rest even when DNS fails or TUN fake-IP hides the real address.
+ANTHROPIC_RESOLVE_HOSTS = ("claude.ai", "api.anthropic.com", "claude.com", "claudeusercontent.com")
+DEFAULT_BLOCK_CIDRS = ("160.79.104.0/21", "2607:6bc0::/32")
 DIAL_ERROR_WORDS = ("error", "timeout", "refused", "failed", "reset", "no route", "unreachable", "eof")
 
 
@@ -126,8 +139,15 @@ class GuardConfig:
     claude_procs: list[str] = field(default_factory=lambda: ["claude", "claude-desktop"])
     claude_cmd_patterns: list[str] = field(default_factory=lambda: ["@anthropic-ai/claude-code", "claude-code/cli.js"])
     client_procs: list[str] = field(default_factory=lambda: ["agentero", "Agentero"])
-    strict_network: bool = False
-    require_tun: bool = True
+    # Fail-closed by default: a guarded process may not run when the exit
+    # cannot be verified (trace timeout counts as a soft failure).
+    strict_network: bool = True
+    require_tun: bool = False
+    allow_root: bool = False
+    block_mode: str = "dest"
+    block_cidrs: list[str] = field(default_factory=lambda: list(DEFAULT_BLOCK_CIDRS))
+    resolve_timeout_sec: float = 2.0
+    controller_auto: bool = False
     fail_threshold: int = 2
     ok_threshold: int = 2
     trace_timeout_sec: float = 3.0
@@ -145,6 +165,7 @@ class GuardConfig:
     def __post_init__(self) -> None:
         self.controller = self.controller.removeprefix("http://").removeprefix("https://").rstrip("/")
         self.expect_country = self.expect_country.upper()
+        self.block_mode = self.block_mode if self.block_mode in ("dest", "full") else "dest"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None, dry: bool | None = None) -> "GuardConfig":
@@ -161,8 +182,12 @@ class GuardConfig:
                 ["@anthropic-ai/claude-code", "claude-code/cli.js"],
             ),
             client_procs=_as_list(raw.get("clientProcs"), ["agentero", "Agentero"]),
-            strict_network=_as_bool(raw.get("strictNetwork"), False),
-            require_tun=_as_bool(raw.get("requireTun"), True),
+            strict_network=_as_bool(raw.get("strictNetwork"), True),
+            require_tun=_as_bool(raw.get("requireTun"), False),
+            allow_root=_as_bool(raw.get("allowRoot"), False),
+            block_mode=str(raw.get("blockMode") or "dest").strip().lower(),
+            block_cidrs=_as_list(raw.get("blockCidrs"), list(DEFAULT_BLOCK_CIDRS)),
+            resolve_timeout_sec=float(raw.get("resolveTimeoutSec") or 2.0),
             fail_threshold=max(1, int(raw.get("failThreshold") or 2)),
             ok_threshold=max(1, int(raw.get("okThreshold") or 2)),
             trace_timeout_sec=float(raw.get("traceTimeoutSec") or 3.0),
@@ -239,6 +264,9 @@ def load_guard_config(root: Path | None = None, dry: bool | None = None) -> Guar
     path = guard_config_path(root)
     try:
         cfg = GuardConfig.from_file(path, dry=dry)
+        # Remember that the controller came from "auto" so the event loop can
+        # re-discover it when Clash starts later or changes its socket/port.
+        cfg.controller_auto = str(cfg.controller).strip().lower() in ("", "auto")
         cfg.controller = resolve_guard_controller(cfg.controller)
         return cfg
     except FileNotFoundError as exc:
@@ -423,12 +451,20 @@ class HealthChecker:
         except (urllib.error.URLError, TimeoutError, OSError):
             return 0, ""
 
-    def port_open(self) -> bool:
+    def port_open(self, port: int | None = None) -> bool:
         try:
-            with socket.create_connection(("127.0.0.1", self.cfg.proxy_port), timeout=0.6):
+            with socket.create_connection(("127.0.0.1", int(port or self.cfg.proxy_port)), timeout=0.6):
                 return True
         except OSError:
             return False
+
+    def _runtime_port(self, runtime: dict[str, Any]) -> int:
+        """Prefer the live mixed/port from /configs over the static config."""
+        for key in ("mixed-port", "port"):
+            value = runtime.get(key)
+            if isinstance(value, int) and 0 < value < 65536:
+                return value
+        return self.cfg.proxy_port
 
     def tun_enabled(self, configs_text: str) -> bool:
         try:
@@ -446,8 +482,8 @@ class HealthChecker:
             return False
         return any(word in output for word in ("tun", "Meta", "utun"))
 
-    def trace_loc(self) -> str:
-        proxy = f"http://127.0.0.1:{self.cfg.proxy_port}"
+    def trace_loc(self, port: int | None = None) -> str:
+        proxy = f"http://127.0.0.1:{int(port or self.cfg.proxy_port)}"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         request = urllib.request.Request(
             "https://claude.ai/cdn-cgi/trace", headers={"User-Agent": "ClaudeEnvClient-Linux/0.1"}
@@ -476,11 +512,12 @@ class HealthChecker:
         if mode != "rule":
             self._api("/configs", method="PATCH", body=b'{"mode":"rule"}', timeout=1.5)
             return CheckResult(False, f"mode={mode}", hard=False)
-        if not self.port_open():
-            return CheckResult(False, f"proxy port {self.cfg.proxy_port} closed", hard=True)
+        live_port = self._runtime_port(runtime)
+        if not self.port_open(live_port):
+            return CheckResult(False, f"proxy port {live_port} closed", hard=True)
         if self.cfg.require_tun and not self.tun_enabled(text):
             return CheckResult(False, "TUN not enabled", hard=True)
-        loc = self.trace_loc()
+        loc = self.trace_loc(live_port)
         if loc == self.cfg.expect_country:
             return CheckResult(True, loc=loc)
         if loc:
@@ -932,22 +969,32 @@ def _usable_ip(token: str) -> bool:
     return isinstance(parsed, ipaddress.IPv4Address) and parsed in ipaddress.ip_network("198.18.0.0/15")
 
 
-def resolve_anthropic_ips(timeout: float = 1.5) -> list[str]:
+def resolve_anthropic_ips(timeout: float = 2.0) -> list[str]:
     """Resolve Anthropic hostnames for the destination-only block ruleset.
 
-    Uses the platform resolver (covers Clash fake-IP under TUN) and direct
-    public DNS (covers the real addresses when TUN is off).  Failure is
-    non-fatal: the guard still kills guarded processes; it never falls back
-    to a whole-machine drop.
+    Bounded by a total deadline (``timeout``) so a dead resolver can never
+    stall the event loop for long.  Uses the platform resolver (covers Clash
+    fake-IP under TUN) and falls back to direct public DNS only when the
+    platform resolver returned nothing.  Failure is non-fatal: the guard still
+    kills guarded processes and still applies the static CIDRs.
     """
+    deadline = time.monotonic() + max(0.3, float(timeout))
     found: set[str] = set()
-    for host in ANTHROPIC_HOSTS:
+
+    def remaining() -> float:
+        return deadline - time.monotonic()
+
+    # 1) platform resolver (covers fake-IP under TUN)
+    for host in ANTHROPIC_RESOLVE_HOSTS:
+        left = remaining()
+        if left <= 0.05:
+            break
         try:
             result = subprocess.run(
                 ["getent", "ahosts", host],
                 capture_output=True,
                 text=True,
-                timeout=timeout,
+                timeout=min(left, 0.7),
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
@@ -957,10 +1004,18 @@ def resolve_anthropic_ips(timeout: float = 1.5) -> list[str]:
                 token = line.split()[0] if line.split() else ""
                 if _usable_ip(token):
                     found.add(token.strip("[]"))
-        for server in ("1.1.1.1", "223.5.5.5", "8.8.8.8"):
-            for token in _dns_ips(host, server, timeout=min(timeout, 1.0)):
-                if _usable_ip(token):
-                    found.add(token.strip("[]"))
+    # 2) direct DNS only when the platform resolver gave nothing
+    if not found:
+        for host in ANTHROPIC_RESOLVE_HOSTS:
+            for server in ("1.1.1.1", "223.5.5.5", "8.8.8.8"):
+                left = remaining()
+                if left <= 0.05:
+                    break
+                for token in _dns_ips(host, server, timeout=min(left, 0.4)):
+                    if _usable_ip(token):
+                        found.add(token.strip("[]"))
+            if remaining() <= 0.05:
+                break
     return sorted(found, key=lambda ip: (":" in ip, ip))
 
 
@@ -1033,14 +1088,22 @@ def is_ws_log_failure(entry: dict[str, Any], cfg: GuardConfig) -> bool:
 def nft_ruleset_text(cfg: GuardConfig, blocked_ips: list[str] | tuple[str, ...] | None = None) -> str:
     """Build the block ruleset.
 
-    The block is destination-only: traffic to resolved Anthropic addresses
-    from non-root processes is dropped, everything else (including the
-    user's browser and system traffic) keeps working.  Root is always allowed
-    so mihomo can still dial the exit and the guard can verify recovery.
+    ``blockMode=dest`` (default): traffic to Anthropic addresses — resolved
+    hosts plus the static Anthropic CIDRs — is dropped; everything else keeps
+    working.  ``blockMode=full``: every non-root egress is dropped (only
+    loopback, the configured exit endpoint and root/mihomo stay allowed so the
+    guard can still verify recovery).  Root is only allowed in dest mode when
+    ``allowRoot`` is explicitly enabled (default off: sudo must not bypass).
     """
     ips = [str(ip).strip() for ip in (blocked_ips or []) if str(ip).strip()]
-    v4 = sorted({ip for ip in ips if ":" not in ip})
-    v6 = sorted({ip for ip in ips if ":" in ip})
+    cidrs: list[str] = []
+    for item in cfg.block_cidrs or []:
+        try:
+            cidrs.append(str(ipaddress.ip_network(str(item).strip(), strict=False)))
+        except ValueError:
+            continue
+    v4 = sorted({ip for ip in (*ips, *cidrs) if ":" not in ip})
+    v6 = sorted({ip for ip in (*ips, *cidrs) if ":" in ip})
     lines = [
         "table inet claude_guard {",
         "  chain output {",
@@ -1051,13 +1114,19 @@ def nft_ruleset_text(cfg: GuardConfig, blocked_ips: list[str] | tuple[str, ...] 
         addr = "ip6 daddr" if ":" in cfg.exit_ip else "ip daddr"
         lines.append(f"    {addr} {cfg.exit_ip} tcp dport {cfg.exit_port} accept")
         lines.append(f"    {addr} {cfg.exit_ip} udp dport {cfg.exit_port} accept")
-    lines.append("    meta skuid 0 accept")
-    if v4:
-        lines.append("    ip daddr { " + ", ".join(v4) + " } counter drop")
-    if v6:
-        lines.append("    ip6 daddr { " + ", ".join(v6) + " } counter drop")
-    if not v4 and not v6:
-        lines.append("    # no Anthropic addresses resolved; process kill only (no whole-machine drop)")
+    if cfg.block_mode == "full":
+        # Root (mihomo/guard) must stay allowed or recovery can never succeed.
+        lines.append("    meta skuid 0 accept")
+        lines.append("    counter drop")
+    else:
+        if cfg.allow_root:
+            lines.append("    meta skuid 0 accept")
+        if v4:
+            lines.append("    ip daddr { " + ", ".join(v4) + " } counter drop")
+        if v6:
+            lines.append("    ip6 daddr { " + ", ".join(v6) + " } counter drop")
+        if not v4 and not v6:
+            lines.append("    # no Anthropic addresses resolved; process kill only (no whole-machine drop)")
     lines += ["  }", "}"]
     return "\n".join(lines) + "\n"
 
@@ -1174,12 +1243,13 @@ class GuardActions:
         killed = self.kill_guarded()
         if killed:
             self.log("KILLED guarded pids: " + " ".join(str(pid) for pid in killed))
-        ips = resolve_anthropic_ips()
-        if not ips:
+        ips = resolve_anthropic_ips(self.cfg.resolve_timeout_sec)
+        if not ips and not self.cfg.block_cidrs and self.cfg.block_mode != "full":
             self.log("WARN: could not resolve Anthropic addresses; block is process-kill only (no whole-machine drop)")
         self._nft_apply(nft_ruleset_text(self.cfg, ips))
         self.write_state("blocked")
-        self.log(f"BLOCKED: {reason} [dest-only drop ips={','.join(ips) or 'none'}]")
+        mode = "full" if self.cfg.block_mode == "full" else "dest"
+        self.log(f"BLOCKED: {reason} [{mode} drop ips={','.join(ips) or 'none'}]")
 
     def unblock(self) -> None:
         if self.dry:
@@ -1190,29 +1260,36 @@ class GuardActions:
         self.log("UNBLOCKED")
 
     def reset_on_start(self) -> None:
-        """Fresh service start: never inherit a stale blocked state/table.
+        """Keep protection across restarts instead of lifting a stale block.
 
-        A previous crash or force-stop may have left the nft table and
-        state=blocked behind; the network must not stay locked after the
-        guard (re)starts.  evaluate("startup") immediately re-arms if a
-        guarded process is running and unhealthy.
+        If the previous run left ``state=blocked`` (crash, force-stop, reboot
+        while blocked), the block is re-applied so a guard restart can never be
+        used as a window to bypass enforcement.  A block is only lifted when a
+        healthy check passes (or the user runs ``unblock-network.sh``).
         """
         if self.dry:
-            self.log("DRY-RUN would reset stale block state")
+            self.log("DRY-RUN would keep/re-apply stale block state")
+            return
+        if self.state() == "blocked":
+            ips = resolve_anthropic_ips(self.cfg.resolve_timeout_sec)
+            self._nft_apply(nft_ruleset_text(self.cfg, ips))
+            self.log("STARTUP: state=blocked from previous run; block re-applied (fail-closed)")
             return
         self._nft_delete()
-        self.write_state("open")
-        self.log("STARTUP: cleared any stale claude_guard nft table; state=open")
+        self.log("STARTUP: state=open; ensured no stale claude_guard nft table")
 
     def cleanup_on_exit(self) -> None:
-        """Always remove our nft table on stop/exception (fail-open on exit)."""
+        """Fail-closed on exit: never silently lift an active block."""
         if self.dry:
             return
         if self.state() == "blocked":
-            self.unblock()
-        else:
-            self._nft_delete()
-        self.log("EXIT: claude_guard nft table removed (network restored)")
+            self.log(
+                "EXIT: state=blocked kept in place (fail-closed); "
+                "run 'unblock-network.sh' to restore the network"
+            )
+            return
+        self._nft_delete()
+        self.log("EXIT: claude_guard nft table removed")
 
 
 # ------------------------------------------------------------------- watcher
@@ -1245,8 +1322,9 @@ class Watcher:
         self.ws_connected = False
         self.ws_lost_at = self.clock()
         self.ws_blocked = False
-        # Not armed until the first successful health check.  Starting the
-        # guard while Clash is still down must never lock the network.
+        # Informational only: set once a health check has succeeded.  It no
+        # longer gates enforcement — a running guarded process is always
+        # verified fail-closed.
         self.armed = False
         self.retry_at: float | None = None
         self.last_activation_eval = 0.0
@@ -1267,23 +1345,15 @@ class Watcher:
     def evaluate(self, trigger: str, quick_retry: bool = False) -> str:
         """Verify health when a guarded process runs (or the guard is blocked).
 
+        Fail-closed: as soon as a guarded process is running (or the guard is
+        already blocked) an unhealthy/unverifiable environment blocks it —
+        there is no "armed" grace period.  When nothing guarded runs and the
+        state is open the check is skipped (idle machine is never locked).
+
         Returns one of: "idle", "healthy", "blocked", "failed".
         """
         running = self.running()
         state = self.actions.state()
-        if not self.armed and state != "blocked" and not running:
-            # Probe until the first healthy check: this is the only time we
-            # check while idle, so the guard can arm as soon as Clash is up.
-            result = self.checker.check()
-            if result.ok:
-                self.armed = True
-                self.fail_times.clear()
-                self.retry_at = None
-                self.actions.log(f"armed after healthy check ({trigger})")
-                return "healthy"
-            self.actions.log(f"not armed yet ({trigger}: {result.problem}); waiting for Clash")
-            self._schedule_retry(0.5)
-            return "failed"
         if not running and state != "blocked":
             self.ok_count = 0
             self.fail_times.clear()
@@ -1299,13 +1369,8 @@ class Watcher:
                 self.ok_count = 0
             return "healthy"
         self.ok_count = 0
-        if not self.armed and state != "blocked":
-            # Waiting for Clash to become healthy; do not enforce yet.
-            self.actions.log(f"not armed yet ({trigger}: {result.problem}); waiting for a healthy check")
-            self._schedule_retry(0.4 if quick_retry else 0.5)
-            return "failed"
         if result.neutral:
-            self.actions.log(f"trace unavailable ({trigger}: {result.problem}); recorded only")
+            self.actions.log(f"trace unavailable ({trigger}: {result.problem}); recorded only (strictNetwork=false)")
             if quick_retry:
                 self._schedule_retry(0.4)
             return "failed"
@@ -1360,9 +1425,8 @@ class Watcher:
         self.actions.log(f"dial failure {len(self.dial_times)}/{self.cfg.dial_fail_threshold} in {window:.0f}s: {payload}")
         if len(self.dial_times) >= self.cfg.dial_fail_threshold:
             self.dial_times.clear()
-            if not self.armed and self.actions.state() != "blocked":
-                self.actions.log("not armed yet (dial failures while Clash is starting); not blocking")
-                self._schedule_retry(0.5)
+            if not self.running() and self.actions.state() != "blocked":
+                self.actions.log("dial failures while no guarded process runs; not blocking")
                 return "failed"
             self.actions.block(f"dial failures x{self.cfg.dial_fail_threshold}: {payload}")
             return "blocked"
@@ -1381,10 +1445,6 @@ class Watcher:
         if self.ws_connected or self.ws_blocked:
             return
         if self.clock() - self.ws_lost_at < self.cfg.ws_dead_sec:
-            return
-        if not self.armed and self.actions.state() != "blocked":
-            self.actions.log("not armed yet (controller ws not up); not blocking")
-            self._schedule_retry(0.5)
             return
         running = self.running()
         if running or self.actions.state() == "blocked":
@@ -1410,12 +1470,8 @@ class Watcher:
                 changed = True
         if down:
             self.actions.log("event network down (link lost / default route removed)")
-            if not self.armed and self.actions.state() != "blocked":
-                self.actions.log("not armed yet; not blocking on network down")
-                self._schedule_retry(0.5)
-                return False
             outcome = self.evaluate("network down", quick_retry=False)
-            if outcome == "failed" and self.armed and (self.running() or self.actions.state() == "blocked"):
+            if outcome == "failed" and (self.running() or self.actions.state() == "blocked"):
                 # Guide §7 #19: a real link/route loss must still fail closed,
                 # even though a bare trace timeout is record-only.
                 self.actions.block("network down (link lost / default route removed)")
@@ -1439,6 +1495,7 @@ class EventLoop:
         self.ws_logs: MiniWS | None = None
         self.proc_ok = False
         self.stop = False
+        self.next_resolve = 0.0
 
     # ---- sockets
 
@@ -1463,6 +1520,17 @@ class EventLoop:
             self.route_listener = None
 
     def _connect_ws(self) -> None:
+        if (
+            self.cfg.controller_auto
+            and self.ws_conn is None
+            and self.ws_logs is None
+            and self.watcher.clock() >= self.next_resolve
+        ):
+            self.next_resolve = self.watcher.clock() + 5.0
+            resolved = resolve_guard_controller("auto")
+            if resolved and resolved != self.cfg.controller:
+                self.watcher.actions.log(f"controller auto re-resolved: {self.cfg.controller} -> {resolved}")
+                self.cfg.controller = resolved
         scheme, target, port = controller_parts(self.cfg.controller)
         socket_path = target if scheme == "unix" else ""
         host, port = ("localhost", 0) if scheme == "unix" else self.cfg.controller_host_port()
@@ -1642,11 +1710,11 @@ class EventLoop:
             watcher.actions.log("watch stopped")
             return 0
         except Exception:
-            watcher.actions.log("watch crashed; cleaning up nft block before exit")
+            watcher.actions.log("watch crashed")
             raise
         finally:
-            # Fail-open for the user: stopping the guard (signal, systemctl
-            # stop, crash) must never leave the network blocked.
+            # Fail-closed: cleanup_on_exit() keeps an active block in place
+            # (an explicit unblock-network.sh restores the network).
             watcher.actions.cleanup_on_exit()
             self.close()
 
@@ -1707,7 +1775,7 @@ def run_once(root: Path | None = None, dry: bool = False) -> dict[str, Any]:
         finally:
             ws.close()
     return {
-        "ok": result.ok and ws_ok,
+        "ok": (result.ok or result.neutral) and ws_ok,
         "config": str(guard_config_path(root)),
         "state": actions.state(),
         "dry": bool(dry),

@@ -18,6 +18,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cec_linux import chrome, clash_align, engine as engine_mod, firefox, fonts, ipv6, licensing, nm_ipv6, proxyenv, regions, system_identity, watcher  # noqa: E402
+
+try:
+    import yaml as _yaml  # noqa: F401
+except ImportError:  # pragma: no cover
+    _yaml = None
 from cec_linux.clash import controller_parts  # noqa: E402
 from cec_linux.config import ClientConfig  # noqa: E402
 from cec_linux.engine import Engine  # noqa: E402
@@ -324,6 +329,7 @@ class LicensingTests(LinuxCliTestCase):
             licensing.verify_payload(bad, public)
 
 
+@unittest.skipUnless(_yaml is not None, "PyYAML not installed")
 class ClashAlignTests(LinuxCliTestCase):
     def _seed(self, strict_route: bool = False, auto_update: bool = True) -> None:
         data_dir = self.home / ".local" / "share" / clash_align.APP_ID
@@ -461,8 +467,12 @@ class GuardConfigTests(unittest.TestCase):
         self.assertEqual(cfg.claude_procs, ["claude", "claude-desktop"])
         self.assertEqual(cfg.client_procs, ["agentero", "Agentero"])
         self.assertEqual(cfg.claude_cmd_patterns, ["@anthropic-ai/claude-code", "claude-code/cli.js"])
-        self.assertFalse(cfg.strict_network)
-        self.assertTrue(cfg.require_tun)
+        self.assertTrue(cfg.strict_network)
+        self.assertFalse(cfg.require_tun)
+        self.assertFalse(cfg.allow_root)
+        self.assertEqual(cfg.block_mode, "dest")
+        self.assertIn("160.79.104.0/21", cfg.block_cidrs)
+        self.assertIn("2607:6bc0::/32", cfg.block_cidrs)
         self.assertEqual(cfg.expect_country, "GB")
         self.assertEqual(cfg.reconcile_sec, 10.0)
         self.assertEqual(cfg.fail_threshold, 2)
@@ -730,11 +740,28 @@ class NftRulesetTests(unittest.TestCase):
         text = watcher.nft_ruleset_text(watcher.GuardConfig())
         self.assertIn("table inet claude_guard", text)
         self.assertIn('oifname "lo" accept', text)
-        self.assertIn("meta skuid 0 accept", text)
-        self.assertNotIn("daddr", text)
-        # Never fall back to a whole-machine drop: with no resolved Anthropic
-        # destination there is no drop rule at all (the kill still applies).
+        # root (mihomo/guard) is not blanket-allowed by default: sudo must not
+        # bypass the destination block.
+        self.assertNotIn("meta skuid 0 accept", text)
+        # Static Anthropic CIDRs are always blocked even when DNS fails.
+        self.assertIn("160.79.104.0/21", text)
+        self.assertIn("2607:6bc0::/32", text)
+        self.assertIn("counter drop", text)
+
+    def test_no_cidrs_no_ips_never_whole_machine_drop(self) -> None:
+        text = watcher.nft_ruleset_text(watcher.GuardConfig(block_cidrs=[]))
         self.assertNotIn("counter drop", text)
+        self.assertIn("process kill only", text)
+
+    def test_allow_root_is_explicit_opt_in(self) -> None:
+        text = watcher.nft_ruleset_text(watcher.GuardConfig(allow_root=True))
+        self.assertIn("meta skuid 0 accept", text)
+
+    def test_full_block_mode_drops_all_non_root(self) -> None:
+        text = watcher.nft_ruleset_text(watcher.GuardConfig(block_mode="full"))
+        self.assertIn("meta skuid 0 accept", text)
+        self.assertIn("    counter drop", text)
+        self.assertNotIn("ip daddr", text)
 
     def test_exit_endpoint_allow(self) -> None:
         text = watcher.nft_ruleset_text(watcher.GuardConfig(exit_ip="203.0.113.10", exit_port=443))
@@ -744,11 +771,9 @@ class NftRulesetTests(unittest.TestCase):
         self.assertIn("ip6 daddr 2001:db8::1 tcp dport 443 accept", v6)
 
     def test_destination_only_blocks(self) -> None:
-        text = watcher.nft_ruleset_text(watcher.GuardConfig(), ["203.0.113.10", "2001:db8::1"])
+        text = watcher.nft_ruleset_text(watcher.GuardConfig(block_cidrs=[]), ["203.0.113.10", "2001:db8::1"])
         self.assertIn("ip daddr { 203.0.113.10 } counter drop", text)
         self.assertIn("ip6 daddr { 2001:db8::1 } counter drop", text)
-        # root (mihomo) and loopback stay allowed so recovery is possible
-        self.assertIn("meta skuid 0 accept", text)
         self.assertIn('oifname "lo" accept', text)
 
     def test_usable_ip_keeps_fakeip(self) -> None:
@@ -892,32 +917,32 @@ class WatcherStateMachineTests(LinuxCliTestCase):
         self.assertFalse(obj.on_network_events([("route", 0, 1)]))
         self.assertEqual(actions.state(), "open")
 
-    def test_unarmed_guard_never_blocks_on_startup(self) -> None:
-        # Clash/controller not up yet when the service starts: stay open.
+    def test_startup_blocks_when_guarded_running_and_unhealthy(self) -> None:
+        # Fail-closed: a guarded process may not run when Clash/controller is
+        # not up yet — there is no "armed" grace period.
         obj, _checker, actions = self._make(
             watcher.CheckResult(False, "controller unreachable", hard=True), running=True
         )
-        obj.armed = False
-        self.assertEqual(obj.evaluate("startup"), "failed")
-        self.assertEqual(actions.state(), "open")
-        self.assertIsNotNone(obj.retry_at)
-        # Another hard failure still does not block while unarmed.
-        self.now += 1.0
-        self.assertEqual(obj.evaluate("retry"), "failed")
-        self.assertEqual(actions.state(), "open")
+        self.assertEqual(obj.evaluate("startup"), "blocked")
+        self.assertEqual(actions.state(), "blocked")
 
-    def test_unarmed_guard_does_not_block_on_ws_dead_or_link_down(self) -> None:
+    def test_startup_does_not_block_when_idle(self) -> None:
+        obj, checker, actions = self._make(
+            watcher.CheckResult(False, "controller unreachable", hard=True), running=False
+        )
+        self.assertEqual(obj.evaluate("startup"), "idle")
+        self.assertEqual(actions.state(), "open")
+        self.assertEqual(checker.calls, 0)
+
+    def test_ws_dead_and_link_down_block_even_before_first_healthy_check(self) -> None:
         obj, _checker, actions = self._make(
             watcher.CheckResult(False, "controller unreachable", hard=True), running=True
         )
-        obj.armed = False
         obj.ws_connected = False
         obj.ws_lost_at = 100.0
         self.now = 120.0
         obj.check_ws_deadline()
-        self.assertEqual(actions.state(), "open")
-        obj.on_network_events([("link", 3, 0)])
-        self.assertEqual(actions.state(), "open")
+        self.assertEqual(actions.state(), "blocked")
 
     def test_unarmed_armed_by_first_healthy_check(self) -> None:
         obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
@@ -926,18 +951,28 @@ class WatcherStateMachineTests(LinuxCliTestCase):
         self.assertTrue(obj.armed)
         self.assertEqual(actions.state(), "open")
 
-    def test_cleanup_on_exit_unblocks(self) -> None:
+    def test_cleanup_on_exit_keeps_block_fail_closed(self) -> None:
         obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
         actions.block("test")
         self.assertEqual(actions.state(), "blocked")
         actions.cleanup_on_exit()
-        self.assertEqual(actions.state(), "open")
+        self.assertEqual(actions.state(), "blocked")
 
-    def test_reset_on_start_clears_stale_block(self) -> None:
+    def test_cleanup_on_exit_removes_table_when_open(self) -> None:
+        obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
+        with mock.patch.object(watcher.GuardActions, "_nft_delete") as delete:
+            actions.cleanup_on_exit()
+        self.assertEqual(actions.state(), "open")
+        self.assertTrue(delete.called)
+
+    def test_reset_on_start_keeps_and_reapplies_stale_block(self) -> None:
         obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
         actions.block("test")
-        actions.reset_on_start()
-        self.assertEqual(actions.state(), "open")
+        with mock.patch.object(watcher.GuardActions, "_nft_apply", return_value=True) as apply_rule, \
+             mock.patch.object(watcher, "resolve_anthropic_ips", return_value=[]):
+            actions.reset_on_start()
+        self.assertEqual(actions.state(), "blocked")
+        self.assertTrue(apply_rule.called)
 
     def test_cleanup_on_exit_skips_when_dry(self) -> None:
         obj, _checker, actions = self._make(watcher.CheckResult(True, loc="GB"))
@@ -978,6 +1013,25 @@ class WatcherStateMachineTests(LinuxCliTestCase):
 
 
 class HealthCheckerTests(unittest.TestCase):
+    def test_live_mixed_port_overrides_static_config(self) -> None:
+        h = watcher.HealthChecker(watcher.GuardConfig(proxy_port=7897))
+        seen: dict[str, object] = {}
+
+        def fake_open(port=None):
+            seen["port_open"] = port
+            return True
+
+        def fake_trace(port=None):
+            seen["trace"] = port
+            return "GB"
+
+        with mock.patch.object(h, "_api", return_value=(200, json.dumps({"mode": "rule", "mixed-port": 7890}))), \
+             mock.patch.object(h, "port_open", side_effect=fake_open), \
+             mock.patch.object(h, "trace_loc", side_effect=fake_trace):
+            result = h.check()
+        self.assertTrue(result.ok)
+        self.assertEqual(seen, {"port_open": 7890, "trace": 7890})
+
     def test_trace_timeout_is_soft(self) -> None:
         h = watcher.HealthChecker(watcher.GuardConfig(strict_network=True))
         with mock.patch.object(h, "_api", return_value=(200, json.dumps({"mode": "rule", "tun": {"enable": True}}))), \
@@ -987,8 +1041,8 @@ class HealthCheckerTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertFalse(result.hard)
 
-    def test_trace_timeout_neutral_by_default(self) -> None:
-        h = watcher.HealthChecker(watcher.GuardConfig())
+    def test_trace_timeout_neutral_when_strict_network_disabled(self) -> None:
+        h = watcher.HealthChecker(watcher.GuardConfig(strict_network=False))
         with mock.patch.object(h, "_api", return_value=(200, json.dumps({"mode": "rule", "tun": {"enable": True}}))), \
              mock.patch.object(h, "port_open", return_value=True), \
              mock.patch.object(h, "trace_loc", return_value=""):

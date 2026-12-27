@@ -6,7 +6,7 @@ from typing import Any
 
 from cec_linux.logs import get_logger
 from cec_linux.regions import RegionProfile
-from cec_linux.util import atomic_write_text, read_text, run, sysroot, which
+from cec_linux.util import atomic_write_text, read_text, run, sysroot, which, chown_if_root
 
 log = get_logger("system")
 ENV_D_NAME = "90-claude-env-client.conf"
@@ -112,7 +112,7 @@ def write_locale(lang: str, home: Path) -> None:
     # Per-user fallback for desktop sessions (environment.d is honoured by systemd user session).
     env_path = env_d_path(home)
     atomic_write_text(env_path, f"LANG={lang}\nLC_ALL={lang}\n", mode=0o600)
-    os.chown(env_path, home.stat().st_uid, -1)
+    chown_if_root(env_path, home.stat().st_uid)
 
 
 def capture_system(home: Path) -> dict[str, Any]:
@@ -173,7 +173,7 @@ def restore_system(backup: dict[str, Any], home: Path) -> None:
         if item.get("exists") and item.get("text") is not None:
             atomic_write_text(path, str(item["text"]), mode=0o644 if key == "localeConf" else 0o600)
             if key == "envD":
-                os.chown(path, home.stat().st_uid, -1)
+                chown_if_root(path, home.stat().st_uid)
         elif path.exists():
             path.unlink()
 

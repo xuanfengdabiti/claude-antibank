@@ -35,6 +35,8 @@ def policy_dict(profile: RegionProfile, config: ClientConfig) -> dict[str, Any]:
         "DnsOverHttpsMode": "off",
         "BuiltInDnsClientEnabled": False,
         "WebRtcIPHandling": "disable_non_proxied_udp",
+        # Legacy/alternate key name kept in sync for older Chromium builds.
+        "WebRtcIPHandlingPolicy": "disable_non_proxied_udp",
         "DefaultGeolocationSetting": 2,
         "QuicAllowed": False,
     }

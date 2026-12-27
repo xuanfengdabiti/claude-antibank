@@ -227,12 +227,18 @@ class Engine:
 
             if changed.get("clash"):
                 log.info("apply operation: clash")
-                align_result = align_mod.align_clash(self.config, reload_clash=False)
+                # Reload the running core right after aligning so the new
+                # runtime config (strict-route/DNS/rules) takes effect now.
+                align_result = align_mod.align_clash(self.config, reload_clash=True)
                 state["completed"].append({"operation": "clash", "data": {
                     "backup": align_result.get("backup"),
                     "files": align_result.get("backupMap") or [],
                 }})
                 self._save_state(directory, state)
+                if align_result.get("reloadError"):
+                    log.warning("clash reload after align failed: %s", align_result["reloadError"])
+                else:
+                    log.info("clash runtime reloaded=%s", align_result.get("reloaded"))
 
             if changed.get("ipv6"):
                 log.info("apply operation: ipv6")

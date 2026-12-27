@@ -25,7 +25,9 @@ def chrome_policy_specs(profile: RegionProfile) -> list[dict[str, Any]]:
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "DnsOverHttpsMode", "data": "off", "type": sz},
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "BuiltInDnsClientEnabled", "data": 0, "type": dword},
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "WebRtcIPHandling", "data": "disable_non_proxied_udp", "type": sz},
+        {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "WebRtcIPHandlingPolicy", "data": "disable_non_proxied_udp", "type": sz},
         {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "DefaultGeolocationSetting", "data": 2, "type": dword},
+        {"root": "HKLM", "path": CHROME_POLICY_PATH, "name": "QuicAllowed", "data": 0, "type": dword},
     ]
 
 
@@ -54,14 +56,13 @@ def extension_policy_present(extension_id: str) -> bool:
 
 
 def apply_chrome(profile: RegionProfile, config: ClientConfig) -> list[dict[str, Any]]:
-    if not config.extension_id_valid():
-        raise ValueError("请填写有效的 Chrome Web Store Extension ID（32 个 a-p 字符）。")
+    """Write Chrome policies; install the extension only when an ID is set."""
     specs = chrome_policy_specs(profile)
     backups = capture_values(specs)
     try:
         for item in specs:
             set_value(item["root"], item["path"], item["name"], item["data"], int(item["type"]))
-        if not extension_policy_present(config.chrome_extension_id):
+        if config.extension_id_valid() and not extension_policy_present(config.chrome_extension_id):
             entries = _force_entries()
             index = 1
             while str(index) in entries:
@@ -77,12 +78,12 @@ def apply_chrome(profile: RegionProfile, config: ClientConfig) -> list[dict[str,
 
 
 def chrome_matches(profile: RegionProfile, config: ClientConfig) -> bool:
-    if not config.extension_id_valid():
-        return False
     for spec in chrome_policy_specs(profile):
         current = capture_value(spec["root"], spec["path"], spec["name"])
         if not current.get("exists") or current.get("data") != spec["data"] or current.get("type") != spec["type"]:
             return False
+    if not config.extension_id_valid():
+        return True  # policies only; extension install is optional
     return extension_policy_present(config.chrome_extension_id)
 
 

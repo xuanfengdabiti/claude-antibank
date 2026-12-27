@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 安全启停守护（带回滚）：
 #   guard-control.sh start   先备份网络并在锁屏/未就绪时拒绝启动；启动失败自动回滚
-#   guard-control.sh stop    停止前先备份网络；停止后清理 claude_guard 表（由守护退出钩子完成）
+#   guard-control.sh stop    停止前先备份网络；停止后显式删除 claude_guard 表并置 state=open（守护退出本身 fail-closed，不清表）
 #   guard-control.sh status  查看单元、状态、nft 表；不改变任何东西
 # 用法: bash scripts/guard/guard-control.sh start|stop|status [--no-enable]
 set -euo pipefail

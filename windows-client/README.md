@@ -29,7 +29,15 @@ windows-client/
 │  └─ manage.py            管理 CLI：init / issue / revoke / list
 ├─ chrome-extension/       随客户端打包的扩展源码（manifest v3 + spoof.js）
 ├─ tools/pack_extension.py 用 Chrome 打包 CRX、算 Extension ID、生成 update.xml
-├─ tests/                  单元与本地集成测试（regions / license / fonts）
+├─ scripts/
+│  ├─ setup.ps1            一键：装依赖 → 自检 → 预检 → 应用（UAC）→ 可选安装守护 → 体检
+│  ├─ check.ps1            只读体检：客户端状态 + 守护任务/心跳/状态/防火墙规则/日志
+│  └─ guard/
+│     ├─ claude-guard.ps1  实时守护（WMI 进程事件 + 网络事件 + Clash WebSocket + 防火墙封锁）
+│     ├─ guard-watchdog.ps1 心跳过期重启守护任务
+│     ├─ install-guard.ps1 / uninstall-guard.ps1 / unblock-guard.ps1
+│     └─ guardian.config.example.json
+├─ tests/                  单元与本地集成测试（regions / license / fonts / engine）
 ├─ _venv.ps1               构建虚拟环境定位（默认在 %LOCALAPPDATA%\ClaudeEnvClientBuild\venv）
 ├─ build.ps1               安装依赖 + PyInstaller 打包 → dist\ClaudeEnvClient\
 ├─ run_dev.ps1             开发模式启动 GUI / 命令行
@@ -87,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 2. **1. 只读预检**：检查系统/Chrome/Clash 控制器；读取 `Claude` 分组当前节点，经代理访问 `claude.ai/cdn-cgi/trace` 得到出口国家，并校验连接快照里链路经过 `Claude` 分组。
 3. **2. 生成变更预览**：按出口国家生成地区模板（GB 固定 en-GB + Europe/London；US 必须手选时区），列出每个项目是否需要变更，不写系统。
 4. **3. 创建还原点并应用**：再次预检 → 写计划到 `%LOCALAPPDATA%\ClaudeEnvClient\transactions\<id>\plan.json` → UAC 提权 worker 执行：
-   校验许可证 → 复核出口与链路 → `Checkpoint-Computer` 系统还原点 → 逐项应用并记录快照 → 全部校验通过才 `COMMITTED`；任一步失败按快照回滚。
+   （`requireLicense=true` 时）校验许可证 → 复核出口与链路 → `Checkpoint-Computer` 系统还原点 → 逐项应用并记录快照 → 全部校验通过才 `COMMITTED`；任一步失败按快照回滚。
 5. **撤销最近配置**：按最近事务快照恢复系统区域/时区、定位注册表、IPv6、字体、Chrome 策略（不需要许可证）。
 
 命令行等价物：
@@ -95,11 +103,80 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```text
 main.py --preflight                         只读预检（JSON）
 main.py --dry-run [--no-chrome ...]         预检 + 计划预览（不落盘）
-main.py --activate <CODE>                   在线激活
+main.py --apply [--no-chrome ...]           预检 → 计划 → 自动 UAC 应用（默认免授权）
+main.py --rollback [TRANSACTION]            回滚最近一次（或指定事务），自动 UAC
+main.py --status                            授权/最近事务/预检状态
+main.py --activate <CODE>                   在线激活（仅 requireLicense=true 时需要）
 main.py --license-status                    查看/刷新许可证状态
 main.py --self-test                         版本、字体源、字体目录自检
 main.py --country US --us-timezone "Eastern Standard Time" ...   指定地区（默认 AUTO=跟随出口）
 ```
+
+## 免授权直接运行（脚本）
+
+不需要激活码，也不要求填 Chrome Extension ID（未填时只写 Chrome 策略、不装扩展）：
+
+```powershell
+cd windows-client
+# 一键：装依赖 → 自检 → 预检 → 应用（弹 UAC）→ 可选安装守护 → 体检
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -Guard          # 同时安装实时守护
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -NoChrome -NoFonts
+
+# 单独体检（客户端状态 + 守护任务/心跳/状态/防火墙规则/最近日志）
+powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+
+# 直接用 CLI
+$py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
+& $py main.py --self-test
+& $py main.py --preflight
+& $py main.py --apply --no-chrome
+& $py main.py --rollback
+& $py main.py --status
+```
+
+> 授权默认关闭（`client_config.json` 的 `requireLicense: false`）。要启用授权校验：
+> 把 `requireLicense` 改成 `true` 或设置环境变量 `CLAUDE_ENV_REQUIRE_LICENSE=1`，此时 `--apply` 才会校验许可证。
+
+## 实时守护（Windows，事件驱动 fail-closed）
+
+`scripts\guard\claude-guard.ps1` 与 Linux 的 `cec watch` 语义一致：**不轮询检测**，有事件才动作。
+
+| 触发（实时） | 行为 |
+|---|---|
+| WMI `Win32_ProcessStartTrace/StopTrace` | `claude.exe` / `claude-desktop` / Claude Code CLI（`node.exe` 且命令行含 `@anthropic-ai/claude-code`）/ `agentero.exe` 及其进程树启动的瞬间校验健康 |
+| `NetworkChange.NetworkAvailabilityChanged` / `NetworkAddressChanged` | 链路断开立即校验（断网 fail-closed） |
+| mihomo WebSocket `/connections` | 被守护进程的 Anthropic 连接链路不含 `Claude` 分组 → 立即封锁；有连接活动时重新校验出口 |
+| mihomo WebSocket `/logs?level=warning` | Claude 分组 / Anthropic 域名拨号失败达到阈值 → 封锁 |
+| WebSocket 断开超过 `wsDeadSec` | 被守护进程在跑（或已封锁）→ 封锁 |
+| 对账兜底 `reconcileSec` | 仅防事件丢失，默认 10s |
+
+健康校验：控制器可达、`mode=rule`（自动改回）、实际 `mixed-port` 端口可连、`requireTun` 时 TUN 开启、
+经代理访问 `claude.ai/cdn-cgi/trace` 的 `loc == expectCountry`；trace 失败默认按 `failThreshold` 连续计数后封锁（`strictNetwork=true`）。
+
+封锁动作：先 `CloseMainWindow` → `Stop-Process -Force` 关闭被守护进程（含进程树），再用 Windows 防火墙
+（组 `ClaudeGuard`）出站阻止：解析出的 Anthropic IP + 静态 CIDR（`160.79.104.0/21`、`2607:6bc0::/32`），
+以及被守护进程的可执行文件（如 `claude.exe`）本身；`node.exe` 不会整体封（避免影响其他 Node 程序）。
+**退出/崩溃不清规则**：处于 `blocked` 时保留防火墙规则，下次启动会立即重新下发；恢复方式为健康复检连续通过
+`okThreshold` 次自动解封，或显式运行 `unblock-guard.ps1`。
+
+```powershell
+# 只读体检（JSON）：健康 / WebSocket / 被守护进程 / 状态
+powershell -ExecutionPolicy Bypass -File scripts\guard\claude-guard.ps1 -Once
+# 前台试跑（只记录，不杀不封）
+powershell -ExecutionPolicy Bypass -File scripts\guard\claude-guard.ps1 -Dry
+# 安装为计划任务（开机自启、SYSTEM、带看门狗每分钟检查心跳）——需要管理员
+powershell -ExecutionPolicy Bypass -File scripts\guard\install-guard.ps1
+# 一键解封（停用任务 + 删除 ClaudeGuard 防火墙规则 + state=open）
+powershell -ExecutionPolicy Bypass -File scripts\guard\unblock-guard.ps1
+# 彻底卸载（删任务 + 删规则）
+powershell -ExecutionPolicy Bypass -File scripts\guard\uninstall-guard.ps1
+```
+
+守护配置：`%ProgramData%\ClaudeEnvClient\guardian.config.json`（`install-guard.ps1` 会从
+`scripts\guard\guardian.config.example.json` 复制一份；也可用 `-ConfigPath` 或环境变量
+`CLAUDE_GUARD_ROOT` / `CLAUDE_GUARD_CONFIG` 指定）。日志：`logs\claude-guard.log`，
+状态：`logs\claude-guard.state`，心跳：`logs\claude-guard.heartbeat`（看门狗超过 45s 未更新就重启任务）。
 
 ## 配置项（client_config.json）
 
@@ -110,10 +187,11 @@ main.py --country US --us-timezone "Eastern Standard Time" ...   指定地区（
 | `clashController` / `clashSecret` | `auto` 时自动探测：`guardian.config.json`、`%ProgramData%\clash-verge-service\users\*\runtime\config.yaml`、`verge.yaml`、9097/9090 | `auto` |
 | `proxyPort` | 经 Clash 混合端口做出口 trace | `7897` |
 | `group` | Clash 分组名 | `Claude` |
-| `chromeExtensionId` | 32 位 a–p 的扩展 ID；无效时 GUI 默认不勾选 Chrome 项 | `REPLACE_WITH_EXTENSION_ID` |
+| `chromeExtensionId` | 32 位 a–p 的扩展 ID；无效时只写 Chrome 策略、不安装扩展（不再硬失败） | `REPLACE_WITH_EXTENSION_ID` |
 | `chromeExtensionUpdateUrl` | 扩展更新地址（Web Store 或自建 update.xml） | `https://clients2.google.com/service/update2/crx` |
 | `offlineGraceHours` | 断网宽限小时数 | `168` |
 | `requestTimeoutSec` | 网络请求超时 | `10` |
+| `requireLicense` | 是否要求许可证；默认 `false`（免授权直接可跑），环境变量 `CLAUDE_ENV_REQUIRE_LICENSE` 可覆盖 | `false` |
 
 用户级覆盖：`%LOCALAPPDATA%\ClaudeEnvClient\client_config.json`（只接受 `clashController`、`clashSecret`、`proxyPort`、`group`、`chromeExtensionId`、`chromeExtensionUpdateUrl` 这 6 个用户键；`licenseServer` 不在其中，避免旧配置把客户端指到本地地址），
 也可用环境变量 `CLAUDE_ENV_LICENSE_SERVER` / `CLAUDE_ENV_CLASH_CONTROLLER` / `CLAUDE_ENV_CLASH_SECRET` / `CLAUDE_ENV_PROXY_PORT` / `CLAUDE_ENV_CLASH_GROUP` / `CLAUDE_ENV_EXTENSION_ID`。
@@ -181,7 +259,7 @@ cd windows-client
 ```
 
 覆盖：地区模板（GB 自动 / US 必须选时区 / 其它地区拒绝）、DPAPI 加解密、激活→刷新→停用全链路、篡改签名被拒、
-TTF 与 TTC 字体克隆改名。当前结果：8/8 通过。
+TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的计划生成。当前结果：12/12 通过（构建 venv 内）。
 
 ## 故障排查
 
@@ -192,7 +270,8 @@ TTF 与 TTC 字体克隆改名。当前结果：8/8 通过。
 | `无法连接 Clash 控制器` | Clash Verge 没开、外部控制器没开，或 `guardian.config.json` 里 secret 不对；可用 `CLAUDE_ENV_CLASH_CONTROLLER=127.0.0.1:9097` + `CLAUDE_ENV_CLASH_SECRET=...` 指定 |
 | `选择地区 XX 与实际出口 YY 不一致` | 出口国家与所选地区不符，先在 Clash 里切好节点，或目标地区选 AUTO |
 | `创建系统还原点失败` | 系统保护未开启，或 24h 内已创建过还原点（Windows 默认频率限制） |
-| `Chrome 扩展自动安装需要有效的 Extension ID` | 按上一节打包扩展并填写 ID；或先取消勾选 Chrome 项 |
+| `Chrome 扩展自动安装需要有效的 Extension ID` | 已改为非致命：未填 ID 时只写 Chrome 策略、跳过扩展安装；需要扩展时按上一节打包扩展并填写 ID |
+| 守护封锁后想恢复网络 | 管理员运行 `scripts\guard\unblock-guard.ps1`（停用任务 + 删除 ClaudeGuard 防火墙规则 + state=open）；或修好 Clash 后等健康复检自动解封 |
 | 应用后需要生效 | 系统区域/IPv6 需注销或重启；Chrome 需完全退出后重开 |
 
 ## 已知限制（下一版可做）

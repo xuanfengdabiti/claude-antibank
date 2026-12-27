@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# 一键恢复网络：停/禁用守护与 watchdog → 删除 claude_guard nft 表 → state=open →
-# 按最近快照恢复网络文件；恢复前先存一份 pre-restore 快照（可回滚）。
-# 用法: bash scripts/guard/unblock-network.sh [--full] [--restore-snapshot DIR]
+# 一键恢复网络：停/禁用守护与 watchdog → 删除 claude_guard nft 表 → state=open。
+# 默认不改任何系统网络文件（只解封，最安全）；需要按快照恢复网络配置时显式加 --restore
+# （--full 额外恢复 DNS/sysctl/resolv.conf）。恢复前先存一份 pre-restore 快照（可回滚）。
+# 用法: bash scripts/guard/unblock-network.sh [--restore | --full] [--restore-snapshot DIR]
 set -euo pipefail
 
 REAL_USER="${SUDO_USER:-${CLAUDE_ENV_OWNER:-$(id -un)}}"
@@ -11,11 +12,12 @@ fi
 REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
 ROOT="$REAL_HOME/.local/share/claude-net-backup"
 GUARD_DIR="${CLAUDE_GUARD_ROOT:-/opt/claude-env-client}"
-FULL=0; SNAP=""
+FULL=0; RESTORE=0; SNAP=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --full) FULL=1 ;;
-    --restore-snapshot) SNAP="${2:-}"; shift ;;
+    --full) FULL=1; RESTORE=1 ;;
+    --restore) RESTORE=1 ;;
+    --restore-snapshot) SNAP="${2:-}"; RESTORE=1; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
   shift
@@ -55,8 +57,8 @@ mkdir -p "$GUARD_DIR/logs"
 printf 'open\n' > "$GUARD_DIR/logs/claude-guard.state" 2>/dev/null || true
 chown "$REAL_USER":"$REAL_USER" "$GUARD_DIR/logs/claude-guard.state" 2>/dev/null || true
 
-# 3) 按快照恢复网络文件（默认只恢复网络连接相关；--full 连 DNS/sysctl 一起）
-if [ -d "$SRC" ]; then
+# 3) 按快照恢复网络文件（仅 --restore / --full 时执行；默认只解封、不动系统文件）
+if [ "$RESTORE" -eq 1 ] && [ -d "$SRC" ]; then
   [ -d "$SRC/netplan" ] && cp -a "$SRC/netplan/." /etc/netplan/ 2>/dev/null || true
   [ -d "$SRC/NetworkManager" ] && cp -a "$SRC/NetworkManager/." /etc/NetworkManager/ 2>/dev/null || true
   [ -f "$SRC/hosts" ] && cp -a "$SRC/hosts" /etc/hosts 2>/dev/null || true
@@ -86,6 +88,9 @@ if ! ip route show default 2>/dev/null | grep -q .; then
 fi
 ip route flush cache 2>/dev/null || true
 
+if [ "$RESTORE" -eq 0 ]; then
+  echo "（未改动系统网络文件；如需按快照恢复网络配置请加 --restore）"
+fi
 echo "已恢复网络并停用 claude-guard。当前："
 systemctl is-active claude-guard.service 2>&1 || true
 ip route show 2>/dev/null | head -5 || true

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from cec_linux.logs import get_logger
-from cec_linux.util import atomic_write_text, read_text, user_uid
+from cec_linux.util import atomic_write_text, chown_if_root, read_text, user_uid
 
 log = get_logger("proxyenv")
 FILE_NAME = "95-claude-env-proxy.conf"
@@ -37,8 +37,7 @@ def apply_proxyenv(home: Path, proxy_port: int) -> dict[str, Any]:
     atomic_write_text(path, conf_text(proxy_port), mode=0o644)
     try:
         uid = user_uid()
-        if os.geteuid() == 0 and uid is not None:
-            os.chown(path, uid, -1)
+        chown_if_root(path, uid)
     except OSError:
         pass
     return backup

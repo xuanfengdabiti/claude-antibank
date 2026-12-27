@@ -68,7 +68,7 @@ DNS_BLOCK = {
     },
     "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
     "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-    "nameserver": ["https://1.1.1.1/dns-query#Claude"],
+    "nameserver": ["https://1.1.1.1/dns-query"],
     "direct-nameserver": ["223.5.5.5", "119.29.29.29"],
     "direct-nameserver-follow-policy": False,
 }
@@ -94,7 +94,7 @@ def runtime_config_path() -> Path:
     override = os.environ.get("CLAUDE_ENV_RUNTIME_CONFIG")
     if override:
         return Path(override)
-    uid = os.environ.get("CLAUDE_ENV_OWNER_UID") or os.environ.get("SUDO_UID") or str(os.getuid())
+    uid = os.environ.get("CLAUDE_ENV_OWNER_UID") or os.environ.get("SUDO_UID") or str(getattr(os, "getuid", lambda: 0)())
     return Path("/var/lib/clash-verge-service/users") / str(uid) / "runtime" / "config.yaml"
 
 
@@ -108,6 +108,27 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 def _dump_yaml(data: dict[str, Any]) -> str:
     return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
+
+
+def _write_yaml(path: Path, data: dict[str, Any]) -> None:
+    """Write YAML keeping the file's original mode and owner.
+
+    ``atomic_write_text`` replaces the file (new inode, root-owned under
+    sudo); without restoring mode/owner, ``sudo cec align`` would widen the
+    user's Clash files to 0644 root:root and break Clash Verge's own writes.
+    """
+    try:
+        stat = path.stat()
+        mode = stat.st_mode & 0o777
+        uid, gid = stat.st_uid, stat.st_gid
+    except OSError:
+        mode, uid, gid = 0o644, None, None
+    atomic_write_text(path, _dump_yaml(data), mode=mode)
+    if uid is not None and hasattr(os, "chown"):
+        try:
+            os.chown(path, uid, gid)
+        except OSError:
+            pass
 
 
 def _ai_rules(group: str) -> list[str]:
@@ -158,8 +179,8 @@ def _ensure_dns(config: dict[str, Any], group: str = "Claude") -> None:
     settings["fake-ip-filter"] = dns.get("fake-ip-filter") or list(FAKE_IP_FILTER_DEFAULT)
     settings["fake-ip-range6"] = dns.get("fake-ip-range6") or "2001:2::0/64"
     settings["hosts"] = dns.get("hosts") if isinstance(dns.get("hosts"), dict) else {}
-    # nameserver-policy / dns.nameserver use the group from config; replace the
-    # placeholder only if the target group is not Claude (group name is dynamic).
+    # The DNS server must dial through the exit group too (dynamic group name).
+    settings["nameserver"] = [f"https://1.1.1.1/dns-query#{group}"]
     settings["nameserver-policy"] = {
         "geosite:cn": "system",
         "geosite:anthropic": f"https://1.1.1.1/dns-query#{group}",
@@ -188,7 +209,11 @@ def _align_runtime_yaml(path: Path, group: str) -> bool:
     _apply_global_fields(data, group)
     after = _dump_yaml(data)
     if after != before:
-        atomic_write_text(path, after, mode=0o600)
+        try:
+            mode = path.stat().st_mode & 0o777 or 0o600
+        except OSError:
+            mode = 0o600
+        atomic_write_text(path, after, mode=mode)
         return True
     return False
 
@@ -219,10 +244,7 @@ def restore_clash(files: list[dict[str, str]] | None) -> list[str]:
             continue
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            # runtime config is root-owned; keep restrictive mode
-            if dst.exists():
-                dst.chmod(0o600 if "runtime" in str(dst) else 0o644)
+            shutil.copy2(src, dst)  # copy2 also restores the original mode
         except OSError as exc:
             errors.append(f"{dst}: {exc}")
     return errors
@@ -281,7 +303,7 @@ def align_clash(config: ClientConfig, reload_clash: bool = True) -> dict[str, An
         before = _dump_yaml(sub)
         _apply_global_fields(sub, group)
         if _dump_yaml(sub) != before:
-            atomic_write_text(profile_file, _dump_yaml(sub), mode=0o644)
+            _write_yaml(profile_file, sub)
             changed.append(profile_file.name)
 
     # 2) merge profile (DNS/tun/fp, no need to duplicate rules here)
@@ -296,7 +318,7 @@ def align_clash(config: ClientConfig, reload_clash: bool = True) -> dict[str, An
         tun["strict-route"] = True
         merge["tun"] = tun
         if _dump_yaml(merge) != before:
-            atomic_write_text(merge_file, _dump_yaml(merge), mode=0o644)
+            _write_yaml(merge_file, merge)
             changed.append(merge_file.name)
 
     # 3) rules enhancement: remove duplicated AI rules; host-specific rule comes
@@ -330,14 +352,14 @@ def align_clash(config: ClientConfig, reload_clash: bool = True) -> dict[str, An
                     seen.add(item)
                 rest.append(item)
             sub["rules"] = ai + extras + cleaned_prepend + rest
-            atomic_write_text(profile_file, _dump_yaml(sub), mode=0o644)
+            _write_yaml(profile_file, sub)
             if profile_file.name not in changed:
                 changed.append(profile_file.name)
         enhancement["prepend"] = []
         enhancement.setdefault("append", [])
         enhancement.setdefault("delete", [])
         if _dump_yaml(enhancement) != before:
-            atomic_write_text(rules_file, _dump_yaml(enhancement), mode=0o644)
+            _write_yaml(rules_file, enhancement)
             changed.append(rules_file.name)
 
     # 4) Clash Verge base config (persists across reboot/Verge restart)
@@ -350,7 +372,7 @@ def align_clash(config: ClientConfig, reload_clash: bool = True) -> dict[str, An
             tun[key] = True if key == "strict-route" else False
         base["tun"] = tun
         if _dump_yaml(base) != before:
-            atomic_write_text(base_config, _dump_yaml(base), mode=0o644)
+            _write_yaml(base_config, base)
             changed.append(base_config.name)
 
     # 5) generated config snapshot (Clash Verge regenerates it; align anyway)
@@ -359,7 +381,7 @@ def align_clash(config: ClientConfig, reload_clash: bool = True) -> dict[str, An
         before = _dump_yaml(generated)
         _apply_global_fields(generated, group)
         if _dump_yaml(generated) != before:
-            atomic_write_text(generated_config, _dump_yaml(generated), mode=0o644)
+            _write_yaml(generated_config, generated)
             changed.append(generated_config.name)
 
     # 6) service runtime config (root-owned in service mode)
@@ -378,7 +400,7 @@ def align_clash(config: ClientConfig, reload_clash: bool = True) -> dict[str, An
         current_item["option"]["allow_auto_update"] = False
         current_item["option"]["update_interval"] = 0
     if _dump_yaml(profiles) != before:
-        atomic_write_text(profiles_path, _dump_yaml(profiles), mode=0o644)
+        _write_yaml(profiles_path, profiles)
         changed.append(profiles_path.name)
 
     # 8) reload the running core with the aligned runtime config
@@ -412,6 +434,9 @@ def align_clash(config: ClientConfig, reload_clash: bool = True) -> dict[str, An
 
 def clash_needs_alignment(config: ClientConfig) -> bool:
     """True when any persisted Clash layer is not already aligned."""
+    if yaml is None:
+        log.debug("clash alignment probe skipped: PyYAML not installed")
+        return False
     try:
         data_dir = verge_data_dir()
         profiles_path = data_dir / "profiles.yaml"
@@ -451,6 +476,7 @@ def clash_needs_alignment(config: ClientConfig) -> bool:
             rt = _load_yaml(runtime)
             if rt and ((rt.get("tun") or {}).get("strict-route") is not True or (rt.get("tun") or {}).get("ipv6") is not False):
                 return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("clash alignment probe failed: %s", exc)
         return False
     return False

@@ -43,7 +43,7 @@ def _owner_uid() -> str:
         value = os.environ.get(name)
         if value and value.isdigit():
             return value
-    return str(os.getuid())
+    return str(getattr(os, "getuid", lambda: 0)())
 
 
 def _unix_controller(value: str) -> str:

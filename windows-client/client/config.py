@@ -10,6 +10,14 @@ from typing import Any
 from client.util import read_json, atomic_write_json
 
 APP_ID = "ClaudeEnvClient"
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 USER_CONFIG_KEYS = {
     "clashController",
     "clashSecret",
@@ -51,6 +59,9 @@ class ClientConfig:
     chrome_extension_update_url: str = "https://clients2.google.com/service/update2/crx"
     offline_grace_hours: int = 168
     request_timeout_sec: int = 10
+    # Off by default: the client runs without a license unless explicitly
+    # enabled (config "requireLicense": true or CLAUDE_ENV_REQUIRE_LICENSE=1).
+    require_license: bool = False
 
     @classmethod
     def load(cls) -> "ClientConfig":
@@ -69,6 +80,7 @@ class ClientConfig:
             "CLAUDE_ENV_PROXY_PORT": "proxyPort",
             "CLAUDE_ENV_CLASH_GROUP": "group",
             "CLAUDE_ENV_EXTENSION_ID": "chromeExtensionId",
+            "CLAUDE_ENV_REQUIRE_LICENSE": "requireLicense",
         }
         for env_name, key in env_map.items():
             if os.environ.get(env_name):
@@ -85,6 +97,7 @@ class ClientConfig:
             chrome_extension_update_url=str(raw.get("chromeExtensionUpdateUrl", cls.chrome_extension_update_url)),
             offline_grace_hours=int(raw.get("offlineGraceHours", cls.offline_grace_hours)),
             request_timeout_sec=int(raw.get("requestTimeoutSec", cls.request_timeout_sec)),
+            require_license=_as_bool(raw.get("requireLicense"), cls.require_license),
         )
         if not (obj.license_server.startswith("https://") or obj.license_server.startswith("http://127.0.0.1") or obj.license_server.startswith("http://localhost")):
             raise ValueError("授权服务器必须使用 HTTPS；仅本机调试允许 HTTP。")
