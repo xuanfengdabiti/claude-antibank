@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from cec_linux import nm_ipv6
 from cec_linux.logs import get_logger
 from cec_linux.util import atomic_write_text, read_text, run, sysroot, which
 
@@ -55,11 +56,16 @@ def apply_ipv6() -> None:
     log.info("apply ipv6 disable: %s", conf_path())
     atomic_write_text(conf_path(), conf_text(), mode=0o644)
     _apply_runtime()
+    nm_ipv6.apply()
 
 
 def capture_ipv6() -> dict[str, Any]:
     path = conf_path()
-    return {"values": read_values(), "conf": {"exists": path.exists(), "text": read_text(path)}}
+    return {
+        "values": read_values(),
+        "conf": {"exists": path.exists(), "text": read_text(path)},
+        "networkManager": nm_ipv6.capture(),
+    }
 
 
 def restore_ipv6(backup: dict[str, Any]) -> None:
@@ -83,6 +89,7 @@ def restore_ipv6(backup: dict[str, Any]) -> None:
                     proc.write_text(str(value) + "\n")
                 except OSError:
                     pass
+    nm_ipv6.restore(backup.get("networkManager"))
 
 
 def ipv6_matches() -> bool:
@@ -98,4 +105,4 @@ def ipv6_matches() -> bool:
         value = values.get(key)
         if value is not None and value != "1":
             return False
-    return True
+    return nm_ipv6.matches()

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cec_linux import chrome, engine as engine_mod, firefox, fonts, ipv6, licensing, proxyenv, regions, system_identity, watcher  # noqa: E402
+from cec_linux import chrome, clash_align, engine as engine_mod, firefox, fonts, ipv6, licensing, nm_ipv6, proxyenv, regions, system_identity, watcher  # noqa: E402
 from cec_linux.clash import controller_parts  # noqa: E402
 from cec_linux.config import ClientConfig  # noqa: E402
 from cec_linux.engine import Engine  # noqa: E402
@@ -322,6 +322,136 @@ class LicensingTests(LinuxCliTestCase):
         bad = b64(raw.replace(b"x", b"y")) + "." + b64(private.sign(raw))
         with self.assertRaises(Exception):
             licensing.verify_payload(bad, public)
+
+
+class ClashAlignTests(LinuxCliTestCase):
+    def _seed(self, strict_route: bool = False, auto_update: bool = True) -> None:
+        data_dir = self.home / ".local" / "share" / clash_align.APP_ID
+        (data_dir / "profiles").mkdir(parents=True)
+        (data_dir / "profiles" / "Rbg.yaml").write_text(
+            "find-process-mode: strict\n"
+            "ipv6: false\n"
+            "dns:\n"
+            "  enable: true\n"
+            "  ipv6: false\n"
+            "  nameserver-policy:\n"
+            "    \"geosite:cn\": system\n"
+            "    \"geosite:anthropic\": https://1.1.1.1/dns-query#Claude\n"
+            "rules:\n"
+            "- DOMAIN-KEYWORD,host,DIRECT\n"
+            "- PROCESS-NAME,claude.exe,Claude\n"
+            "- PROCESS-NAME,claude,Claude\n"
+            "- DOMAIN-SUFFIX,anthropic.com,Claude\n"
+            "- MATCH,DIRECT\n",
+            encoding="utf-8",
+        )
+        (data_dir / "profiles" / "merge.yaml").write_text(
+            "dns:\n  ipv6: true\n  nameserver:\n  - https://1.1.1.1/dns-query#PROXY\n"
+            "tun:\n  strict-route: false\n",
+            encoding="utf-8",
+        )
+        (data_dir / "profiles" / "rules.yaml").write_text(
+            "prepend:\n- PROCESS-NAME,claude,Claude\n- DOMAIN-KEYWORD,host,DIRECT\nappend: []\ndelete: []\n",
+            encoding="utf-8",
+        )
+        (data_dir / "profiles.yaml").write_text(
+            "current: Rbg\nitems:\n- uid: Rbg\n  type: remote\n  file: Rbg.yaml\n"
+            f"  option:\n    allow_auto_update: {'true' if auto_update else 'false'}\n"
+            "    update_interval: 24\n    merge: merge\n    rules: rules\n",
+            encoding="utf-8",
+        )
+        (data_dir / "config.yaml").write_text(
+            f"mode: rule\nipv6: false\ntun:\n  enable: true\n  strict-route: {'true' if strict_route else 'false'}\n",
+            encoding="utf-8",
+        )
+        (data_dir / "clash-verge.yaml").write_text(
+            f"mode: rule\nipv6: false\ntun:\n  enable: true\n  strict-route: {'true' if strict_route else 'false'}\n",
+            encoding="utf-8",
+        )
+        self.runtime = self.temp / "runtime.yaml"
+        self.runtime.write_text(
+            f"mode: rule\nipv6: false\ntun:\n  enable: true\n  strict-route: {'true' if strict_route else 'false'}\n",
+            encoding="utf-8",
+        )
+        self.env.stop()
+        self.env = mock.patch.dict(os.environ, {
+            "CLAUDE_ENV_SYSROOT": str(self.sysroot),
+            "CLAUDE_ENV_USER_HOME": str(self.home),
+            "CLAUDE_ENV_HOME": str(self.state),
+            "CLAUDE_ENV_CONFIG_HOME": str(self.config),
+            "CLAUDE_ENV_RUNTIME_CONFIG": str(self.runtime),
+        })
+        self.env.start()
+
+    def test_align_fixes_dns_tun_rules_and_reboot_drift(self) -> None:
+        self._seed()
+        result = clash_align.align_clash(ClientConfig.load(), reload_clash=False)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["runtimeChanged"])
+        data_dir = self.home / ".local" / "share" / clash_align.APP_ID
+        for name in ("config.yaml", "clash-verge.yaml", "profiles/Rbg.yaml", "profiles/merge.yaml"):
+            parsed = clash_align.yaml.safe_load((data_dir / name).read_text(encoding="utf-8"))
+            self.assertEqual(parsed["find-process-mode"], "strict", name)
+            self.assertFalse(parsed["ipv6"], name)
+            self.assertEqual(parsed["tun"]["strict-route"], True, name)
+            self.assertFalse(parsed["tun"]["ipv6"], name)
+            self.assertFalse(parsed["dns"]["ipv6"], name)
+            self.assertEqual(parsed["dns"]["nameserver-policy"]["geosite:cn"], "system", name)
+            self.assertEqual(parsed["dns"]["nameserver"][0], "https://1.1.1.1/dns-query#Claude", name)
+        runtime = clash_align.yaml.safe_load(self.runtime.read_text(encoding="utf-8"))
+        self.assertEqual(runtime["tun"]["strict-route"], True)
+        self.assertFalse(runtime["tun"]["ipv6"])
+        sub = clash_align.yaml.safe_load((data_dir / "profiles/Rbg.yaml").read_text(encoding="utf-8"))
+        rules = sub["rules"]
+        self.assertEqual(rules[0], "PROCESS-NAME,claude-desktop,Claude")
+        self.assertFalse(any("claude.exe" in r for r in rules))
+        self.assertEqual(sum(1 for r in rules if r == "PROCESS-NAME,claude,Claude"), 1)
+        self.assertEqual(rules.index("DOMAIN-KEYWORD,host,DIRECT") > rules.index("DOMAIN-SUFFIX,anthropic.com,Claude"), True)
+        enh = clash_align.yaml.safe_load((data_dir / "profiles/rules.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(enh["prepend"], [])
+        profiles = clash_align.yaml.safe_load((data_dir / "profiles.yaml").read_text(encoding="utf-8"))
+        self.assertFalse(profiles["items"][0]["option"]["allow_auto_update"])
+        self.assertEqual(profiles["items"][0]["option"]["update_interval"], 0)
+
+    def test_align_idempotent(self) -> None:
+        self._seed()
+        clash_align.align_clash(ClientConfig.load(), reload_clash=False)
+        second = clash_align.align_clash(ClientConfig.load(), reload_clash=False)
+        for name in ("config.yaml", "profiles/Rbg.yaml", "profiles/merge.yaml", "profiles/rules.yaml", "profiles.yaml"):
+            self.assertFalse(any(name in path for path in second["changed"]), name)
+        self.assertFalse(second["runtimeChanged"])
+
+    def test_align_creates_backup(self) -> None:
+        self._seed()
+        result = clash_align.align_clash(ClientConfig.load(), reload_clash=False)
+        backup = Path(result["backup"])
+        self.assertTrue(backup.is_dir())
+        self.assertTrue(any(p.name.endswith("Rbg.yaml") for p in backup.iterdir()))
+
+
+class NetworkManagerTests(unittest.TestCase):
+    def _row(self, name: str, method: str) -> dict:
+        return {"name": name, "type": "802-11-wireless", "uuid": name, "method": method}
+
+    def test_apply_disables_all_wifi_and_restores(self) -> None:
+        rows = [self._row("a", "auto"), self._row("b", "disabled"), self._row("c", "auto")]
+        backup = {"supported": True, "connections": rows}
+        with mock.patch.object(nm_ipv6, "available", return_value=True), \
+             mock.patch.object(nm_ipv6, "_connections", side_effect=[rows, rows, [self._row("a", "disabled"), self._row("b", "disabled"), self._row("c", "disabled")], [self._row("a", "disabled"), self._row("b", "disabled"), self._row("c", "disabled")]]), \
+             mock.patch.object(nm_ipv6, "run", return_value=mock.Mock(returncode=0)) as run_mock:
+            changed = nm_ipv6.apply()
+        self.assertEqual(changed, ["a", "c"])
+        calls = [call.args[0] for call in run_mock.call_args_list]
+        self.assertIn(["nmcli", "connection", "modify", "a", "ipv6.method", "disabled"], calls)
+        self.assertNotIn(["nmcli", "connection", "modify", "b", "ipv6.method", "disabled"], calls)
+        current = [self._row("a", "disabled"), self._row("b", "disabled"), self._row("c", "disabled")]
+        with mock.patch.object(nm_ipv6, "available", return_value=True), \
+             mock.patch.object(nm_ipv6, "_connections", return_value=current), \
+             mock.patch.object(nm_ipv6, "run", return_value=mock.Mock(returncode=0)) as run_mock:
+            restored = nm_ipv6.restore(backup)
+        self.assertEqual(sorted(restored), ["a", "c"])
+        calls = [call.args[0] for call in run_mock.call_args_list]
+        self.assertIn(["nmcli", "connection", "modify", "a", "ipv6.method", "auto"], calls)
 
 
 class GuardConfigTests(unittest.TestCase):

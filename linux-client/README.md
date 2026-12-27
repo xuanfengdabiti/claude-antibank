@@ -15,6 +15,8 @@ linux-client/
 │  ├─ config.py               配置加载（内置 + ~/.config/claude-env-client 覆盖 + 环境变量）
 │  ├─ regions.py              地区模板（GB: Europe/London + en-GB；US: 必须指定 IANA 时区）
 │  ├─ clash.py                控制器发现（Clash Verge/mihomo/guardian.config；支持 Unix socket）+ 预检（mode/分组/trace/链路）
+│  ├─ clash_align.py          一键对齐 Clash 订阅/merge/基础配置/运行时（规则置顶、DNS 分流、TUN strict-route、IPv6、自动更新）
+│  ├─ nm_ipv6.py              NetworkManager 所有有线/无线连接 ipv6.method=disabled（带备份/回滚）
 │  ├─ system_identity.py      时区（timedatectl/文件兜底）、locale（/etc/locale.conf + environment.d）
 │  ├─ ipv6.py                 /etc/sysctl.d/99-claude-ipv6.conf + sysctl（可选）
 │  ├─ fonts.py                字体克隆（fontTools）+ fc-cache + 可选 fontconfig rejectfont/alias
@@ -28,7 +30,7 @@ linux-client/
 │  ├─ setup.sh                 Linux 一键配置（安装 → self-test → preflight → apply --full）
 │  ├─ check.sh                    一键只读体检（PASS/WARN/FAIL）
 │  └─ guard/                      守护（事件驱动 cec_linux/watcher.py + 旧轮询 guard.sh / block.sh / watchdog.sh / systemd 单元）
-└─ tests/test_linux_cli.py    68 个单元测试（unittest）
+└─ tests/test_linux_cli.py    72 个单元测试（unittest）
 ```
 
 ## 依赖
@@ -60,7 +62,8 @@ sudo bash scripts/install.sh            # 装到 /opt/claude-env-client + /usr/l
 |---|---|
 | `cec preflight` | 只读预检：Clash 控制器 / `mode=rule` / `Claude` 分组当前节点 / 经代理访问 `claude.ai/cdn-cgi/trace` 的出口国家 / `/connections` 链路校验 / 浏览器策略目录 |
 | `cec plan [选项]` | 预检 + 生成变更预览（不写系统） |
-| `cec apply [选项]` | 预检 + 计划 + 应用（需要 root；非 root 会自动 `sudo` 重跑自身） |
+| `cec align` | 一键对齐 Clash 配置（规则/DNS/TUN/IPv6/进程识别/关闭自动更新；带备份，失败可回滚） |
+| `cec apply [选项]` | 预检 + 计划 + 应用（需要 root；非 root 会自动 `sudo` 重跑自身）；默认先对齐 Clash |
 | `cec rollback [--transaction ID \| --list]` | 按快照回滚（默认最近一次事务；需要 root） |
 | `cec status` | 当前环境状态：时区 / 语言 / IPv6 / 字体 / 浏览器策略 / 配置 |
 | `cec diagnose [--no-network]` | **完整环境诊断**（推荐出错先跑）：系统/依赖/工具/配置/所有 Clash 控制器候选逐个探测/出口与链路/时区语言/IPv6/字体/浏览器策略/授权/授权服务器健康检查/最近日志；保存 `diagnose-<时间>.txt` + `.json` 到状态目录 `logs/` 并打印路径 |
@@ -96,6 +99,7 @@ sudo bash scripts/install.sh            # 装到 /opt/claude-env-client + /usr/l
 | `--no-system` | 关 | 不修改时区与系统语言 |
 | `--no-fonts` | 关 | 不生成字体克隆 |
 | `--hide-fonts` | 关 | 额外写 fontconfig `rejectfont` + `alias`（隐藏中文原名，别名指向 `CEC *` 克隆体；有风险，先测中文显示再开） |
+| `--no-clash` | 关 | 跳过 Clash 配置对齐（默认 apply 会先对齐） |
 | `--no-chrome` | 关 | 不写 Chrome/Chromium/Edge 策略 |
 | `--no-firefox` | 关 | 不写 Firefox `user.js` |
 | `--ipv6` | 关 | 同时系统层禁用 IPv6 |
@@ -120,7 +124,8 @@ sudo cec rollback             # 需要时回滚最近一次
 | operation | 写入位置 / 命令 | 回滚 |
 |---|---|---|
 | `system` | 时区：`timedatectl set-timezone <tz>`（无 systemd 时写 `/etc/timezone` + `/etc/localtime` 软链）；语言：`/etc/locale.conf` 的 `LANG=xx_XX.UTF-8` + `~/.config/environment.d/90-claude-env-client.conf` | 恢复原时区（或删除新建文件/软链）、原 locale.conf 与 env.d |
-| `ipv6`（可选） | 写 `/etc/sysctl.d/99-claude-ipv6.conf`（all/default/lo=1）并 `sysctl --system` | 恢复原 conf 文件或删除，恢复原 `/proc/sys/...` 值 |
+| `clash`（默认开） | 对齐当前 Clash Verge 订阅 profile、merge、基础 `config.yaml`、`clash-verge.yaml`、服务运行时 `config.yaml` 与 `profiles.yaml`：Claude 规则置顶（去重、删 Windows 专属规则）、DNS 分流 + ipv6:false、TUN strict-route:true + ipv6:false、find-process-mode:strict、关闭自动更新；本机规则保留在 Claude 规则之后 | 使用事务备份文件恢复（`cec rollback`），对齐前的副本在状态目录 `backups/clash-align-*` |
+| `ipv6`（可选） | 写 `/etc/sysctl.d/99-claude-ipv6.conf`（all/default/lo=1）并 `sysctl --system`；同时把 NetworkManager 所有有线/无线连接 `ipv6.method` 设为 `disabled` | 恢复原 conf 文件或删除，恢复原 `/proc/sys/...` 值；NetworkManager 按 UUID 恢复原 `ipv6.method` |
 | `proxyenv`（可选，`--proxy-env`） | `~/.config/environment.d/95-claude-env-proxy.conf`：`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY=http://127.0.0.1:<proxyPort>`、`NO_PROXY=127.0.0.1,localhost,::1` | 恢复原文件或删除 |
 | `fonts` | 扫描 `/usr/share/fonts` 与 `~/.local/share/fonts` 的 CJK 字体（含 Noto CJK / Source Han / WenQuanYi / Droid / Microsoft YaHei / SimSun / AR PL / WPS 等），用 fontTools 改 name 表为 `CEC Sans` / `CEC Serif` / `CEC Hei`，克隆到 `~/.local/share/fonts/ClaudeEnvClient-user/cec_*`，`fc-cache -f` | 删除本次新建的克隆文件（只允许删该目录内），重新 `fc-cache -f` |
 | `fontconfig`（`--hide-fonts`） | `~/.config/fontconfig/conf.d/60-claude-env-client.conf`：`rejectfont` 原字体路径 + `alias` 原家族名 → 克隆家族名 | 恢复原文件或删除 |
@@ -249,7 +254,7 @@ bash scripts/guard/unblock-network.sh --full
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 68 tests：regions/config/system/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
+python3 -m unittest discover -s tests -v   # 72 tests：regions/config/system/clash_align/ipv6/chrome/firefox/fonts/licensing/engine/guard watcher
 ```
 
 ## Linux 与 Windows 版的差异（有意为之）

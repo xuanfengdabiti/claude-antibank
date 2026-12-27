@@ -113,6 +113,7 @@ def options_from_args(args: argparse.Namespace) -> dict[str, bool]:
     full = bool(getattr(args, "full", False))
     return {
         "system": not getattr(args, "no_system", False),
+        "clash": not getattr(args, "no_clash", False),
         "ipv6": full or bool(getattr(args, "ipv6", False)),
         "proxyenv": full or bool(getattr(args, "proxy_env", False)),
         "fonts": not getattr(args, "no_fonts", False),
@@ -356,6 +357,24 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_align(args: argparse.Namespace) -> int:
+    from cec_linux import clash_align
+
+    ensure_root(_RAW_ARGV)
+    config = ClientConfig.load()
+    result = clash_align.align_clash(config, reload_clash=not args.no_reload)
+    lines = [
+        "已对齐当前 Clash 订阅/配置（备份可在失败时恢复）",
+        f"数据目录: {result['dataDir']}",
+        f"当前订阅: {result['profile']}",
+        f"备份目录: {result['backup']}",
+        f"修改文件: {', '.join(result['changed']) or '(无变更，已符合)'}",
+        f"运行时配置已重载: {'是' if result['reloaded'] else '否'}" + (f"（{result['reloadError']}）" if result.get("reloadError") else ""),
+    ]
+    emit(result, args.json, "\n".join(lines))
+    return 0 if result.get("ok") else 1
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     from cec_linux import watcher as watcher_mod
 
@@ -450,6 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--country", default="AUTO", choices=["AUTO", "GB", "US"], help="目标地区，默认跟随 Clash 出口")
         p.add_argument("--timezone", default="", help="美国出口必填的 IANA 时区，例如 " + "、".join(us_timezone_choices()[:3]))
         p.add_argument("--no-system", action="store_true", help="不修改时区与系统语言")
+        p.add_argument("--no-clash", action="store_true", help="不自动对齐 Clash 配置（默认会先对齐）")
         p.add_argument("--no-fonts", action="store_true", help="不生成字体克隆")
         p.add_argument("--hide-fonts", action="store_true", help="额外写入 fontconfig rejectfont/alias 隐藏中文原名（有风险，默认关）")
         p.add_argument("--no-chrome", action="store_true", help="不写 Chrome/Chromium/Edge 策略")
@@ -515,6 +535,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_json(p)
     add_verbose(p)
     p.set_defaults(func=cmd_deactivate)
+
+    p = sub.add_parser("align", help="一键对齐 Clash 配置（规则/DNS/TUN/IPv6/进程识别/自动更新）")
+    p.add_argument("--no-reload", action="store_true", help="只改文件，不重载运行中的 Clash")
+    add_json(p)
+    add_verbose(p)
+    p.set_defaults(func=cmd_align)
 
     p = sub.add_parser("watch", help="事件驱动守护（实时：内核进程事件 + 路由事件 + Clash WebSocket）")
     p.add_argument("--dry", action="store_true", help="只记录不动作（不杀进程、不写 nft、不改 state）")

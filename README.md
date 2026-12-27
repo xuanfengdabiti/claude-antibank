@@ -15,7 +15,7 @@
 ├─ linux-client\            Linux 命令行版 cec（纯 Python 3 + bash 脚本，无需打包）
 │  ├─ cec_linux\            地区模板 / Clash 预检 / 时区语言 / IPv6 / 字体克隆 / Chrome&Firefox 策略 / 授权 / 事务引擎 / 日志 / 诊断
 │  ├─ scripts\              install.sh / uninstall.sh / check.sh + guard\（守护脚本与 systemd 单元）
-│  ├─ tests\                单元测试（17 个）
+│  ├─ tests\                单元测试（72 个）
 │  └─ README.md             用法 / apply 改什么 / 回滚 / 日志与诊断 / 守护 / 故障排查
 └─ docs\
    └─ 跨平台防封环境改造指导.md   设计手册（信号模型 / 六条不变量 / 三平台适配 / 验收 / 回滚）
@@ -40,9 +40,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1              # 重新打包
 ```bash
 cd linux-client
 chmod +x cec-linux scripts/*.sh scripts/guard/*.sh
-bash scripts/install.sh --user            # 或 sudo bash scripts/install.sh
+bash scripts/setup.sh                     # 一键防封：安装→对齐 Clash→apply→体检（不涉及授权）
+sudo bash scripts/setup.sh --system       # 系统级 + systemd 守护
 cec self-test && cec preflight && cec plan
-sudo cec apply                            # 自动 sudo，失败自动回滚
+sudo cec align && sudo cec apply          # 也可分开执行；apply 默认先对齐 Clash
 cec diagnose                              # 出错时先跑这个，生成 diagnose-*.txt 发给开发者
 bash scripts/check.sh --country GB        # 一键体检
 ```

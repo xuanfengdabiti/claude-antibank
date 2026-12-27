@@ -10,6 +10,7 @@ from typing import Any
 from cec_linux import chrome as chrome_mod
 from cec_linux import firefox as firefox_mod
 from cec_linux import fonts as fonts_mod
+from cec_linux import clash_align as align_mod
 from cec_linux import ipv6 as ipv6_mod
 from cec_linux import proxyenv as proxyenv_mod
 from cec_linux import system_identity as sysid
@@ -54,6 +55,7 @@ class Engine:
         profile = get_region(selected_country, timezone)
         opts: dict[str, bool] = {
             "system": True,
+            "clash": True,
             "ipv6": False,
             "proxyenv": False,
             "fonts": True,
@@ -86,6 +88,12 @@ class Engine:
                 "system",
                 f"时区 → {profile.timezone}；系统语言 → {profile.linux_locale}（/etc/locale.conf + ~/.config/environment.d）",
                 not sysid.system_matches(profile, self.home),
+            ))
+        if opts.get("clash", True):
+            items.append(PlanItem(
+                "clash",
+                "对齐 Clash 配置（规则置顶/DNS 分流/TUN strict-route/IPv6/进程识别/关闭自动更新）",
+                align_mod.clash_needs_alignment(self.config),
             ))
         if opts["ipv6"]:
             items.append(PlanItem(
@@ -217,6 +225,15 @@ class Engine:
                 self._save_state(directory, state)
                 sysid.apply_system(profile, self.home)
 
+            if changed.get("clash"):
+                log.info("apply operation: clash")
+                align_result = align_mod.align_clash(self.config, reload_clash=False)
+                state["completed"].append({"operation": "clash", "data": {
+                    "backup": align_result.get("backup"),
+                    "files": align_result.get("backupMap") or [],
+                }})
+                self._save_state(directory, state)
+
             if changed.get("ipv6"):
                 log.info("apply operation: ipv6")
                 backup = ipv6_mod.capture_ipv6()
@@ -285,6 +302,8 @@ class Engine:
         failures: list[str] = []
         if changed.get("system") and not sysid.system_matches(profile, self.home):
             failures.append("时区或系统语言校验失败")
+        if changed.get("clash") and align_mod.clash_needs_alignment(self.config):
+            failures.append("Clash 配置对齐校验失败")
         if changed.get("ipv6") and not ipv6_mod.ipv6_matches():
             failures.append("IPv6 校验失败")
         if changed.get("proxyenv") and not proxyenv_mod.proxyenv_matches(self.home, self.config.proxy_port):
@@ -314,6 +333,8 @@ class Engine:
                     fonts_mod.restore_fontconfig(data)
                 elif operation == "fonts":
                     fonts_mod.FontManager(self.home).rollback(data)
+                elif operation == "clash":
+                    errors.extend(align_mod.restore_clash(data.get("files")))
                 elif operation == "ipv6":
                     ipv6_mod.restore_ipv6(data)
                 elif operation == "proxyenv":
