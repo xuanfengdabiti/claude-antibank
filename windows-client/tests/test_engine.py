@@ -42,7 +42,7 @@ class PlanWithoutLicenseTests(unittest.TestCase):
             preflight,
             "AUTO",
             "",
-            {"system": False, "location": False, "fonts": False, "chrome": True, "ipv6": False},
+            {"system": False, "location": False, "fonts": False, "chrome": True, "ipv6": False, "dns": False},
             save=False,
         )
         operations = [item["operation"] for item in plan["items"]]
@@ -58,7 +58,7 @@ class PlanWithoutLicenseTests(unittest.TestCase):
             preflight,
             "AUTO",
             "",
-            {"system": False, "location": False, "fonts": False, "chrome": True, "ipv6": False},
+            {"system": False, "location": False, "fonts": False, "chrome": True, "ipv6": False, "dns": False},
             save=True,
         )
         self.assertTrue(Path(plan["planPath"]).exists())

@@ -31,6 +31,41 @@ if ($py) {
 }
 
 Write-Host ''
+Write-Host '== DNS 防泄漏 =='
+if ($py) {
+    if ($py -eq 'py') { $dnsRaw = & py -3 $mainPy --dns-check } else { $dnsRaw = & $py $mainPy --dns-check }
+    $dnsJson = $null
+    try { $dnsJson = ((@($dnsRaw) | Out-String).Trim()) | ConvertFrom-Json } catch {}
+    if ($dnsJson) {
+        if ($dnsJson.ok -eq $false -or $dnsJson.error) {
+            Write-Host ('（无法检查：' + [string]$dnsJson.error + '）')
+        } else {
+            if ($dnsJson.aligned) {
+                Write-Host '配置对齐: 是（Clash fake-ip + 分组 DoH + geosite:cn→system + TUN 劫持 53）' -ForegroundColor Green
+            } else {
+                Write-Host '配置对齐: 否' -ForegroundColor Yellow
+                foreach ($iss in @($dnsJson.issues)) { if ($iss) { Write-Host ('  - ' + [string]$iss) } }
+            }
+            foreach ($w in @($dnsJson.warnings)) { if ($w) { Write-Host ('  [提示] ' + [string]$w) -ForegroundColor Yellow } }
+            if ($dnsJson.live) {
+                $live = $dnsJson.live
+                if ($live.fakeIp) {
+                    Write-Host ('实际解析: {0} -> {1}（fake-ip，DNS 已走 Clash）' -f $live.host, (@($live.ips) -join ', ')) -ForegroundColor Green
+                } elseif ($live.error) {
+                    Write-Host ('实际解析: {0} 失败（{1}）' -f $live.host, $live.error) -ForegroundColor Yellow
+                } else {
+                    Write-Host ('实际解析: {0} -> {1}（不是 fake-ip，系统 DNS 可能未走 Clash）' -f $live.host, (@($live.ips) -join ', ')) -ForegroundColor Yellow
+                }
+            }
+        }
+    } else {
+        Write-Host '（DNS 检查输出无法解析）'
+    }
+} else {
+    Write-Host '（未找到 Python，跳过 DNS 检查）'
+}
+
+Write-Host ''
 Write-Host '== 系统还原点（最近 3 个） =='
 try {
     $points = @(Get-ComputerRestorePoint -ErrorAction Stop | Sort-Object SequenceNumber -Descending | Select-Object -First 3)

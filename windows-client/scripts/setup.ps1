@@ -14,6 +14,7 @@ param(
     [switch]$NoChrome,
     [switch]$NoLocation,
     [switch]$AllowIpv6,
+    [switch]$NoDns,
     [switch]$SkipRestorePoint,
     [string]$Python = '',
     [switch]$NoElevate
@@ -42,6 +43,7 @@ if (-not (Test-Admin)) {
     if ($NoChrome) { $argList += '-NoChrome' }
     if ($NoLocation) { $argList += '-NoLocation' }
     if ($AllowIpv6) { $argList += '-AllowIpv6' }
+    if ($NoDns) { $argList += '-NoDns' }
     if ($SkipRestorePoint) { $argList += '-SkipRestorePoint' }
     if ($Python) { $argList += @('-Python', ('"' + $Python + '"')) }
     $argList += '-NoElevate'
@@ -187,8 +189,8 @@ function Invoke-PyJson {
 
 Write-Host '==> 第 2 步：检查 Python 依赖'
 $depsOk = $false
-if ($py -eq 'py') { & py -3 -c "import cryptography, fontTools" 2>$null; $depsOk = ($LASTEXITCODE -eq 0) }
-else { & $py -c "import cryptography, fontTools" 2>$null; $depsOk = ($LASTEXITCODE -eq 0) }
+if ($py -eq 'py') { & py -3 -c "import cryptography, fontTools, yaml" 2>$null; $depsOk = ($LASTEXITCODE -eq 0) }
+else { & $py -c "import cryptography, fontTools, yaml" 2>$null; $depsOk = ($LASTEXITCODE -eq 0) }
 if (-not $depsOk) {
     Write-Host '==> 安装依赖（requirements.txt）'
     $code = Invoke-Py @('-m', 'pip', 'install', '-r', (Join-Path $appDir 'requirements.txt'))
@@ -199,7 +201,7 @@ if (-not $depsOk) {
     }
     Set-Result 2 'OK' '已安装 requirements.txt'
 } else {
-    Set-Result 2 'OK' '已就绪（cryptography / fontTools）'
+    Set-Result 2 'OK' '已就绪（cryptography / fontTools / pyyaml）'
 }
 
 Write-Host '==> 第 3 步：自检'
@@ -233,6 +235,7 @@ if ($NoFonts) { $applyArgs += '--no-fonts' }
 if ($NoChrome) { $applyArgs += '--no-chrome' }
 if ($NoLocation) { $applyArgs += '--no-location' }
 if ($AllowIpv6) { $applyArgs += '--allow-ipv6' }
+if ($NoDns) { $applyArgs += '--no-dns' }
 if ($SkipRestorePoint) { $applyArgs += '--skip-restore-point' }
 Write-Host '==> 第 5 步：应用配置（已提权）'
 $apply = Invoke-PyJson $applyArgs

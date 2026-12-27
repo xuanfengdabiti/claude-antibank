@@ -161,6 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--license-status", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--allow-ipv6", action="store_true")
+    parser.add_argument("--no-dns", action="store_true", help="不对齐 Clash DNS 防泄漏配置（不推荐）")
+    parser.add_argument("--dns-check", action="store_true", help="检查 Clash DNS 防泄漏对齐状态与实际解析")
     parser.add_argument("--no-fonts", action="store_true")
     parser.add_argument("--no-chrome", action="store_true")
     parser.add_argument("--no-location", action="store_true")
@@ -174,6 +176,7 @@ def _options(args: argparse.Namespace) -> dict[str, bool]:
         "fonts": not args.no_fonts,
         "chrome": not args.no_chrome,
         "ipv6": args.allow_ipv6,
+        "dns": not args.no_dns,
     }
 
 
@@ -275,6 +278,7 @@ def _cmd_rollback(args: argparse.Namespace, config, engine) -> int:
 def _cmd_status(config, engine) -> int:
     from client import __version__
     from client.clash import preflight
+    from client.clash_dns import dns_status
     from client.licensing import LicenseManager
     from client.util import is_admin, read_json
 
@@ -295,6 +299,7 @@ def _cmd_status(config, engine) -> int:
         "latestTransaction": transaction_id,
         "latestState": state.get("status"),
         "lastRestorePoint": read_json(engine.root / "restore-point.json", None),
+        "dns": dns_status(config, include_live=True),
         "stateDir": str(engine.root),
         "preflight": {
             "ok": current.get("ok"),
@@ -352,6 +357,12 @@ def run_cli(args: argparse.Namespace) -> int:
     if args.preflight:
         print_json(preflight(config))
         return 0
+    if args.dns_check:
+        from client.clash_dns import dns_status
+
+        status = dns_status(config, include_live=True)
+        print_json(status)
+        return 0 if status.get("ok") and status.get("aligned") else 1
     if args.dry_run:
         current = preflight(config)
         plan = engine.create_plan(current, args.country, args.us_timezone, _options(args), save=False)
@@ -393,6 +404,7 @@ def main() -> int:
         args.activate,
         args.license_status,
         args.preflight,
+        args.dns_check,
         args.dry_run,
         args.apply,
         args.rollback is not None,

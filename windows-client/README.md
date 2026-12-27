@@ -108,8 +108,10 @@ main.py --preflight                         只读预检（JSON）
 main.py --dry-run [--no-chrome ...]         预检 + 计划预览（不落盘）
 main.py --apply [--no-chrome ...]           先创建系统还原点 → 预检 → 计划 → 自动 UAC 应用（默认免授权）
 main.py --apply --skip-restore-point ...    跳过还原点（不推荐；仅用于系统还原不可用的机器）
+main.py --dns-check                         检查 Clash DNS 防泄漏对齐状态与实际解析（fake-ip）
+main.py --apply --no-dns                    跳过 Clash DNS 对齐（不推荐）
 main.py --rollback [TRANSACTION]            回滚最近一次（或指定事务），自动 UAC
-main.py --status                            授权/最近事务/预检状态
+main.py --status                            授权/最近事务/预检状态（含 DNS 状态）
 main.py --activate <CODE>                   在线激活（仅 requireLicense=true 时需要）
 main.py --license-status                    查看/刷新许可证状态
 main.py --self-test                         版本、字体源、字体目录自检
@@ -126,9 +128,10 @@ cd windows-client
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -Guard          # 同时安装实时守护
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -NoChrome -NoFonts
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -NoDns              # 跳过 Clash DNS 对齐（不推荐）
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -SkipRestorePoint  # 跳过还原点（不推荐）
 
-# 单独体检（客户端状态 + 最近还原点 + 守护任务/心跳/状态/防火墙规则/最近日志）
+# 单独体检（客户端状态 + DNS 防泄漏 + 最近还原点 + 守护任务/心跳/状态/防火墙规则/最近日志）
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1
 
 # 直接用 CLI
@@ -136,6 +139,7 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
 & $py main.py --self-test
 & $py main.py --preflight
 & $py main.py --apply --no-chrome
+& $py main.py --dns-check
 & $py main.py --rollback
 & $py main.py --status
 ```
@@ -150,7 +154,7 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
 ```text
 ================ 执行结果汇总 ================
 [成功] 1. 系统还原点（备份）  序号 12，2026-12-27 16:20:00（出问题运行 scripts\restore-point.ps1 -Restore latest 或 rstrui.exe）
-[成功] 2. Python 依赖  已就绪（cryptography / fontTools）
+[成功] 2. Python 依赖  已就绪（cryptography / fontTools / pyyaml）
 [成功] 3. 自检  版本 0.1.0，管理员=是
 [成功] 4. 只读预检  出口 GB，节点 CHENBO-DE-UK，分组 Claude，链路校验通过
 [成功] 5. 应用配置  事务 3f2a…（已提交）
@@ -158,6 +162,7 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
       [成功] 关闭真实定位并设置 GB 默认坐标
       [无需修改] 生成并注册当前用户英文家族名字体副本（已是目标状态）
       [成功] 写入 Chrome 持久策略并安装指定扩展
+      [成功] DNS 防泄漏：Clash fake-ip + Claude 分组 DoH + 国内 geosite:cn→system + TUN 劫持 53
       [提示] Chrome 扩展 ID 未配置：仅写入 Chrome 策略，不安装扩展。
 [跳过] 6. 实时守护  未安装（需要时加 -Guard 或运行 scripts\guard\install-guard.ps1）
 [成功] 7. 体检  已完成（详见上方体检输出）
@@ -169,6 +174,31 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
 最后一行给出「结果：失败（哪几步）」，脚本退出码为 1。`main.py --apply` 直接运行时 JSON 里也带
 `summary` 字段（`items[].result` = `success` / `failed` / `rolled_back` / `not_run` / `unchanged`），
 在终端里还会把同样内容的汇总打印到 stderr（stdout 仍是纯 JSON）。
+
+## DNS 防泄漏（Clash fake-ip + 分组 DoH + TUN 劫持 53）
+
+`--apply` / `setup.ps1` / 一次性脚本默认都会执行（`--no-dns`、`setup.ps1 -NoDns` 可关闭）。思路与 Linux 端 `clash_align.py` 一致：
+**不改系统 DNS（保持 DHCP），把 Clash Verge 的 DNS 配置对齐成「国内走 system、国外/AI 走出口分组 DoH、TUN 劫持 53」**，
+并在应用后通过 Clash 控制器重载、立刻校验实际解析结果。
+
+对齐内容（所有写入都先备份到 `%LOCALAPPDATA%\ClaudeEnvClient\backups\clash-dns-<时间>`，回滚时原样恢复并重载）：
+
+| 层 | 文件 | 写入内容 |
+|---|---|---|
+| 当前订阅 | `profiles\<uid>.yaml` | `dns.enable: true`、`enhanced-mode: fake-ip`、`fake-ip-range: 198.18.0.1/16`、`ipv6: false`、`nameserver: [https://1.1.1.1/dns-query#<分组>]`、`nameserver-policy`（`geosite:cn → system`、`geosite:anthropic` 与 anthropic/claude/statsig 域名 → 分组 DoH）、`default-nameserver` / `proxy-server-nameserver: [223.5.5.5, 119.29.29.29]`、`direct-nameserver: [system]`、`direct-nameserver-follow-policy: false`、`find-process-mode: strict`、`ipv6: false`、`tun.strict-route: true`、`tun.ipv6: false`、`tun.dns-hijack: [any:53]` |
+| Profile Enhancement（merge） | `profiles\<merge uid>.yaml` | 同上 DNS/tun 字段，**订阅自动更新也不会把 DNS 冲掉** |
+| Verge 全局 DNS 覆盖 | `dns_config.yaml` | 同样对齐 `nameserver` / `nameserver-policy`，避免打开 DNS 覆盖时把 DNS 指到 `#PROXY` 或真实 DNS |
+| 运行时配置 | `%ProgramData%\clash-verge-service\users\<hash>\runtime\config.yaml`（非服务模式为 `clash-verge.yaml`） | 同上，并调用 `PUT /configs?force=true` 重载，立即生效 |
+| 订阅选项 | `profiles.yaml` | 当前订阅 `allow_auto_update: false`、`update_interval: 0`，防止更新覆盖 DNS/规则 |
+
+校验与提示：
+
+- 应用后校验上述各层是否都对齐（任一项不满足则回滚并报「DNS 防泄漏配置校验失败」）。
+- 重载后实测解析 `claude.ai`：返回 `198.18.x.x`（fake-ip）说明系统 DNS 已被 Clash 接管；返回真实 IP 会给出提示。
+- 若 Clash Verge 的 TUN 未开启，会明确告警「系统 DNS 不会被劫持到 Clash，仍可能泄露」，请在 Verge 里开启 TUN 模式后重跑。
+- Chrome 侧同时已有策略 `DnsOverHttpsMode=off`、`BuiltInDnsClientEnabled=0`、`QuicAllowed=0`（见 Chrome 策略项），避免浏览器绕过 Clash 自己走 DoH。
+- 单独检查：`main.py --dns-check`（JSON：`aligned` / `issues` / `warnings` / `tunEnabled` / `live.fakeIp`）或 `scripts\check.ps1` 的「DNS 防泄漏」小节。
+- 只读预检不会改任何东西；`--dry-run` 里 DNS 项会显示是否需要修改。
 
 ## 系统还原点（第一步备份 / 出问题一键还原）
 
@@ -221,6 +251,7 @@ $py = "$env:LOCALAPPDATA\ClaudeEnvClientBuild\venv\Scripts\python.exe"
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -Guard          # 同时安装实时守护
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoChrome -NoFonts
+powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoDns           # 跳过 Clash DNS 对齐（不推荐）
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoInstallPython   # 没 Python 时不要自动装
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -NoPause          # 结束不等回车
 powershell -ExecutionPolicy Bypass -File .\ClaudeEnvClient-OneTime.ps1 -SkipRestorePoint  # 跳过还原点（不推荐）
@@ -365,7 +396,9 @@ cd windows-client
 覆盖：地区模板（GB 自动 / US 必须选时区 / 其它地区拒绝）、DPAPI 加解密、激活→刷新→停用全链路、篡改签名被拒、
 TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的计划生成、系统还原点（描述清洗、失败诊断、
 `CLAUDE_ENV_RESTORE_POINT_DONE` 复用 / `CLAUDE_ENV_SKIP_RESTORE_POINT` 跳过、`--apply` 在还原点失败时中止）、
-应用结果汇总（已提交/已回滚/失败/未执行逐项判定）。当前结果：34/34 通过（构建 venv 内）。
+应用结果汇总（已提交/已回滚/失败/未执行逐项判定）、DNS 防泄漏对齐（fake-ip/分组 DoH/geosite:cn→system 匹配、泄漏字段拒绝、
+多层对齐与幂等、自动更新关闭、备份回滚、写入中途失败自动恢复、TUN 关闭告警、重载失败上报、动态分组名、fake-ip 判定）。
+当前结果：52/52 通过（构建 venv 内，需 `pyyaml`）。
 
 ## 故障排查
 
@@ -380,6 +413,8 @@ TTF 与 TTC 字体克隆改名、免授权默认值与 Chrome 扩展缺省时的
 | `Chrome 扩展自动安装需要有效的 Extension ID` | 已改为非致命：未填 ID 时只写 Chrome 策略、跳过扩展安装；需要扩展时按上一节打包扩展并填写 ID |
 | 守护封锁后想恢复网络 | 管理员运行 `scripts\guard\unblock-guard.ps1`（停用任务 + 删除 ClaudeGuard 防火墙规则 + state=open）；或修好 Clash 后等健康复检自动解封 |
 | 应用后需要生效 | 系统区域/IPv6 需注销或重启；Chrome 需完全退出后重开 |
+| `DNS 防泄漏` 项失败 / 提示 TUN 未开启 | 先确认 Clash Verge 正在运行、当前订阅是你要用的那个；开启 Verge 的 TUN 模式后重跑；用 `main.py --dns-check` 看具体未对齐的层与 `live.fakeIp`。写入前的原文件在 `%LOCALAPPDATA%\ClaudeEnvClient\backups\clash-dns-*`，也可直接 `--rollback` |
+| 本机没装 `pyyaml` | `setup.ps1` 会自动 `pip install -r requirements.txt`；手工执行 `python -m pip install pyyaml` |
 
 ## 已知限制（下一版可做）
 

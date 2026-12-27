@@ -9,6 +9,7 @@ from typing import Any
 
 from client.chrome import apply_chrome, chrome_matches, chrome_policy_specs, restore_chrome
 from client.clash import ClashClient, ClashError
+from client.clash_dns import apply_dns_align, dns_status, restore_dns
 from client.config import ClientConfig, local_root
 from client.fonts import FontManager
 from client.models import PlanItem
@@ -87,7 +88,7 @@ class Engine:
         if selected_country != observed["country"]:
             raise RuntimeError(f"选择地区 {selected_country} 与实际出口 {observed['country']} 不一致。")
         profile = get_region(selected_country, us_timezone)
-        opts = {"system": True, "location": True, "ipv6": False, "fonts": True, "chrome": True}
+        opts = {"system": True, "location": True, "ipv6": False, "fonts": True, "chrome": True, "dns": True}
         opts.update(options or {})
         warnings: list[str] = []
         if opts["chrome"] and not self.config.extension_id_valid():
@@ -111,6 +112,21 @@ class Engine:
             items.append(PlanItem("fonts", "生成并注册当前用户英文家族名字体副本", not manager.matches()))
         if opts["chrome"]:
             items.append(PlanItem("chrome", "写入 Chrome 持久策略并安装指定扩展", not chrome_matches(profile, self.config)))
+        if opts["dns"]:
+            dns_info = dns_status(self.config)
+            if dns_info.get("error"):
+                raise RuntimeError(
+                    "无法检查 Clash DNS 配置：" + str(dns_info["error"])
+                    + "；如确定不需要 DNS 防泄漏对齐，可加 --no-dns。"
+                )
+            for text in dns_info.get("warnings") or []:
+                if text not in warnings:
+                    warnings.append(text)
+            items.append(PlanItem(
+                "dns",
+                f"DNS 防泄漏：Clash fake-ip + {self.config.group} 分组 DoH + 国内 geosite:cn→system + TUN 劫持 53",
+                not dns_info.get("aligned"),
+            ))
         if not items:
             raise RuntimeError("没有选中任何配置项目。")
 
@@ -232,6 +248,14 @@ class Engine:
                 state["completed"].append({"operation": "chrome", "data": backups})
                 self._save_state(directory, state)
 
+            if changed.get("dns"):
+                dns_result = apply_dns_align(self.config, reload_clash=True)
+                atomic_write_json(directory / "dns.json", dns_result)
+                state["completed"].append({"operation": "dns", "data": dns_result})
+                self._save_state(directory, state)
+                if dns_result.get("reloadError"):
+                    raise RuntimeError("Clash DNS 配置已写入但重载失败：" + str(dns_result["reloadError"]))
+
             self._verify(profile, changed)
             state["status"] = "COMMITTED"
             state["finishedAt"] = iso_now()
@@ -262,6 +286,11 @@ class Engine:
             failures.append("字体文件校验失败")
         if changed.get("chrome") and not chrome_matches(profile, self.config):
             failures.append("Chrome 策略或扩展安装策略校验失败")
+        if changed.get("dns"):
+            dns_info = dns_status(self.config)
+            if not dns_info.get("aligned"):
+                detail = "；".join(str(item) for item in (dns_info.get("issues") or []))
+                failures.append("DNS 防泄漏配置校验失败" + (f"（{detail}）" if detail else ""))
         if failures:
             raise RuntimeError("；".join(failures))
 
@@ -282,6 +311,8 @@ class Engine:
                     restore_values(data)
                 elif operation == "system":
                     restore_system_state(data)
+                elif operation == "dns":
+                    errors.extend(restore_dns(data, self.config))
             except Exception as exc:
                 errors.append(f"{operation}: {exc}")
         return errors

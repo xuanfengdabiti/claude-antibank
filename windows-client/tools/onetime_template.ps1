@@ -9,7 +9,7 @@
 # 可选参数：
 #   -Guard            同时安装实时守护（守护脚本会复制到 %ProgramData%\ClaudeEnvClient\guard 长期保留）
 #   -NoGuard          不安装守护（默认）
-#   -NoFonts / -NoChrome / -NoLocation / -AllowIpv6   透传给 setup.ps1
+#   -NoFonts / -NoChrome / -NoLocation / -AllowIpv6 / -NoDns   透传给 setup.ps1
 #   -SkipRestorePoint 跳过系统还原点（不推荐）
 #   -NoInstallPython  没装 Python 3.12 时不自动安装（默认自动下载安装）
 #   -Python <路径>    指定 Python 解释器
@@ -22,6 +22,7 @@ param(
     [switch]$NoChrome,
     [switch]$NoLocation,
     [switch]$AllowIpv6,
+    [switch]$NoDns,
     [switch]$SkipRestorePoint,
     [switch]$InstallPython,
     [switch]$NoInstallPython,
@@ -70,7 +71,7 @@ if (-not (Test-Admin)) {
     if ($NoElevate) { Write-Host '需要管理员权限：请用“以管理员身份运行”的 PowerShell 执行本脚本。'; exit 1 }
     Write-Host '正在请求管理员权限（UAC）...'
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $ScriptSelf + '"'), '-NoElevate')
-    foreach ($sw in @('Guard', 'NoGuard', 'NoFonts', 'NoChrome', 'NoLocation', 'AllowIpv6', 'SkipRestorePoint', 'InstallPython', 'NoInstallPython', 'NoPause', 'KeepScript')) {
+    foreach ($sw in @('Guard', 'NoGuard', 'NoFonts', 'NoChrome', 'NoLocation', 'AllowIpv6', 'NoDns', 'SkipRestorePoint', 'InstallPython', 'NoInstallPython', 'NoPause', 'KeepScript')) {
         if ([bool](Get-Variable -Name $sw -ValueOnly)) { $argList += ('-' + $sw) }
     }
     foreach ($pair in @(@('Python', $Python), @('ClashGroup', $ClashGroup), @('ProxyPort', $ProxyPort), @('ClashController', $ClashController), @('ClashSecret', $ClashSecret))) {
@@ -175,6 +176,7 @@ try {
     if ($NoChrome) { $setupArgs += '-NoChrome' }
     if ($NoLocation) { $setupArgs += '-NoLocation' }
     if ($AllowIpv6) { $setupArgs += '-AllowIpv6' }
+    if ($NoDns) { $setupArgs += '-NoDns' }
     if ($SkipRestorePoint) { $setupArgs += '-SkipRestorePoint' }
     & powershell.exe @setupArgs
     $exitCode = $LASTEXITCODE

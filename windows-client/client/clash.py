@@ -134,6 +134,24 @@ class ClashClient:
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise ClashError(f"Clash API {path} 请求失败：{exc}") from exc
 
+    def request_json(self, method: str, path: str, body: bytes | None = None) -> dict[str, Any]:
+        url = f"http://{self.controller}{path}"
+        headers = self._headers()
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise ClashError(f"Clash API {method} {path} 请求失败：{exc}") from exc
+
+    def reload_config(self, config_path: Path | str) -> None:
+        """Ask the running core to reload the given runtime config file."""
+        body = json.dumps({"path": str(config_path)}).encode("utf-8")
+        self.request_json("PUT", "/configs?force=true", body)
+
     def trace(self) -> dict[str, str]:
         proxy = f"http://127.0.0.1:{self.proxy_port}"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
